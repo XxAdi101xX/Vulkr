@@ -102,7 +102,7 @@ Here are the rest of the external libraries used that are included as submodules
 - [Dear ImGui](https://github.com/ocornut/imgui) -> Immediate mode graphics user interface; mainly used for debugging
 - [spdlog](https://github.com/gabime/spdlog) -> Fast/low-overhead logging library
 - [stb](https://github.com/nothings/stb) -> Single file public domain libraries; mainly used for image loading helpers
-- [tiny glTF](https://github.com/syoyo/tinygltf) -> Performant glTF library
+- [tinygltf v3](https://github.com/syoyo/tinygltf) -> C11 glTF loader; the engine uses its arena-based `tiny_gltf_v3` runtime
 - [tinyobjloader](https://github.com/tinyobjloader/tinyobjloader) -> Performant OBJ loading library
 - [volk](https://github.com/zeux/volk) -> Meta-loader for Vulkan
 - [Basis Universal](https://github.com/BinomialLLC/basis_universal) -> Texture transcoder used for the compressed glTF materials

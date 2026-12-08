@@ -136,11 +136,17 @@ target_include_directories(imgui PUBLIC ${IMGUI_DIR})
 
 set_property(TARGET imgui PROPERTY FOLDER "ThirdParty")
 
-# tinygltf
-add_library(tinygltf INTERFACE)
+# tinygltf v3 (C runtime)
 set(TINYGLTF_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tinygltf)
-target_sources(tinygltf INTERFACE ${TINYGLTF_DIR}/tiny_gltf.h ${TINYGLTF_DIR}/json.hpp)
-target_include_directories(tinygltf INTERFACE ${TINYGLTF_DIR})
+add_library(tinygltf STATIC ${TINYGLTF_DIR}/tiny_gltf_v3.c)
+target_include_directories(tinygltf PUBLIC ${TINYGLTF_DIR})
+target_compile_definitions(tinygltf PRIVATE TINYGLTF3_ENABLE_FS _CRT_SECURE_NO_WARNINGS)
+set_target_properties(tinygltf PROPERTIES
+	C_STANDARD 11
+	C_STANDARD_REQUIRED ON
+	C_EXTENSIONS OFF
+)
+set_property(TARGET tinygltf PROPERTY FOLDER "ThirdParty")
 
 # Basis Universal
 add_library(basis_universal INTERFACE)

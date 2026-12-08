@@ -360,3 +360,5 @@ FodyWeavers.xsd
 
 # CMake Related Build Files
 build/
+# clangd / clang tooling compilation database (generated, see build/)
+compile_commands.json

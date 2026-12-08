@@ -24,11 +24,12 @@
 
 #include "gltf_mesh.h"
 
+#include <fstream>
+
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
-#define TINYGLTF_NO_STB_IMAGE_WRITE
-#include "tiny_gltf.h"
+#include "tiny_gltf_v3.h"
 
 #include "common/logger.h"
 #include "common/helpers.h"
@@ -39,70 +40,92 @@ namespace vulkr
 namespace
 {
 
-glm::mat4 getNodeMatrix(const tinygltf::Node &node)
+std::string toStdString(const tg3_str &str)
 {
-	if (node.matrix.size() == 16)
+	return str.data ? std::string(str.data, str.len) : std::string();
+}
+
+void logGltfErrors(const tg3_error_stack &errors, const std::string &path)
+{
+	for (uint32_t i = 0; i < errors.count; ++i)
 	{
-		return glm::make_mat4(node.matrix.data());
+		const tg3_error_entry &entry = errors.entries[i];
+		LOGE("glTF {} [{}]: {}", path, static_cast<int>(entry.code), entry.message ? entry.message : "(no message)");
+	}
+}
+
+glm::mat4 getNodeMatrix(const tg3_node &node)
+{
+	if (node.has_matrix)
+	{
+		glm::mat4 matrix{ 1.0f };
+		for (int32_t column = 0; column < 4; ++column)
+		{
+			for (int32_t row = 0; row < 4; ++row)
+			{
+				matrix[column][row] = static_cast<float>(node.matrix[column * 4 + row]);
+			}
+		}
+		return matrix;
 	}
 
 	glm::mat4 matrix{ 1.0f };
+	matrix = glm::translate(matrix, glm::vec3(static_cast<float>(node.translation[0]), static_cast<float>(node.translation[1]), static_cast<float>(node.translation[2])));
 
-	if (node.translation.size() == 3)
-	{
-		matrix = glm::translate(matrix, glm::vec3(node.translation[0], node.translation[1], node.translation[2]));
-	}
+	const glm::quat rotation{ static_cast<float>(node.rotation[3]), static_cast<float>(node.rotation[0]), static_cast<float>(node.rotation[1]), static_cast<float>(node.rotation[2]) };
+	matrix *= glm::mat4_cast(rotation);
 
-	if (node.rotation.size() == 4)
-	{
-		const glm::quat rotation{ static_cast<float>(node.rotation[3]), static_cast<float>(node.rotation[0]), static_cast<float>(node.rotation[1]), static_cast<float>(node.rotation[2]) };
-		matrix *= glm::mat4_cast(rotation);
-	}
-
-	if (node.scale.size() == 3)
-	{
-		matrix = glm::scale(matrix, glm::vec3(node.scale[0], node.scale[1], node.scale[2]));
-	}
-
-	return matrix;
+	return glm::scale(matrix, glm::vec3(static_cast<float>(node.scale[0]), static_cast<float>(node.scale[1]), static_cast<float>(node.scale[2])));
 }
 
 /* Reads an accessor element by element so interleaved buffer views with a byte stride are handled as well. elementSize
    is the size of one accessor element (component count times component size) and is only used for tightly packed views */
 template <typename T>
-const T *getAccessorElement(const tinygltf::Model &model, const tinygltf::Accessor &accessor, size_t index, size_t elementSize = sizeof(T))
+const T *getAccessorElement(const tg3_model &model, const tg3_accessor &accessor, size_t index, size_t elementSize = sizeof(T))
 {
-	const tinygltf::BufferView &bufferView = model.bufferViews[accessor.bufferView];
-	const size_t stride = bufferView.byteStride != 0 ? bufferView.byteStride : elementSize;
-	const unsigned char *data = model.buffers[bufferView.buffer].data.data() + bufferView.byteOffset + accessor.byteOffset;
+	const tg3_buffer_view &bufferView = model.buffer_views[accessor.buffer_view];
+	const size_t stride = bufferView.byte_stride != 0 ? bufferView.byte_stride : elementSize;
+	const unsigned char *data = model.buffers[bufferView.buffer].data.data + bufferView.byte_offset + accessor.byte_offset;
 	return reinterpret_cast<const T *>(data + index * stride);
 }
 
-uint32_t readIndex(const tinygltf::Model &model, const tinygltf::Accessor &accessor, size_t index)
+uint32_t readIndex(const tg3_model &model, const tg3_accessor &accessor, size_t index)
 {
-	switch (accessor.componentType)
+	switch (accessor.component_type)
 	{
-	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
+	case TG3_COMPONENT_TYPE_UNSIGNED_BYTE:
 		return *getAccessorElement<unsigned char>(model, accessor, index);
-	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
+	case TG3_COMPONENT_TYPE_UNSIGNED_SHORT:
 		return *getAccessorElement<unsigned short>(model, accessor, index);
-	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
+	case TG3_COMPONENT_TYPE_UNSIGNED_INT:
 		return *getAccessorElement<unsigned int>(model, accessor, index);
 	default:
-		LOGEANDABORT("Unsupported glTF index component type {}", accessor.componentType);
+		LOGEANDABORT("Unsupported glTF index component type {}", accessor.component_type);
 	}
 }
 
-/* The slot of the material's base colour texture in the bindless array, which is the index of the image it decodes from */
-uint32_t getBaseColorTextureSlot(const tinygltf::Model &model, int32_t materialIndex)
+int32_t findAttribute(const tg3_primitive &primitive, const char *name)
 {
-	if (materialIndex < 0 || materialIndex >= static_cast<int32_t>(model.materials.size()))
+	for (uint32_t i = 0; i < primitive.attributes_count; ++i)
+	{
+		if (tg3_str_equals_cstr(primitive.attributes[i].key, name))
+		{
+			return primitive.attributes[i].value;
+		}
+	}
+	return -1;
+}
+
+/* The slot of the material's base colour texture in the bindless array, which is the index of the image it decodes from */
+uint32_t getBaseColorTextureSlot(const tg3_model &model, int32_t materialIndex)
+{
+	if (materialIndex < 0 || static_cast<uint32_t>(materialIndex) >= model.materials_count)
 	{
 		return 0u;
 	}
 
-	const int32_t textureIndex = model.materials[materialIndex].pbrMetallicRoughness.baseColorTexture.index;
-	if (textureIndex < 0 || textureIndex >= static_cast<int32_t>(model.textures.size()))
+	const int32_t textureIndex = model.materials[materialIndex].pbr_metallic_roughness.base_color_texture.index;
+	if (textureIndex < 0 || static_cast<uint32_t>(textureIndex) >= model.textures_count)
 	{
 		return 0u;
 	}
@@ -111,34 +134,37 @@ uint32_t getBaseColorTextureSlot(const tinygltf::Model &model, int32_t materialI
 	return imageIndex >= 0 ? to_u32(imageIndex) : 0u;
 }
 
-void collectNode(const tinygltf::Model &model, int32_t nodeIndex, const glm::mat4 &parentMatrix, GltfMeshData &meshData)
+void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &parentMatrix, GltfMeshData &meshData)
 {
-	const tinygltf::Node &node = model.nodes[nodeIndex];
+	const tg3_node &node = model.nodes[nodeIndex];
 	const glm::mat4 worldMatrix = parentMatrix * getNodeMatrix(node);
 
-	if (node.mesh >= 0)
+	if (node.mesh >= 0 && static_cast<uint32_t>(node.mesh) < model.meshes_count)
 	{
-		for (const tinygltf::Primitive &primitive : model.meshes[node.mesh].primitives)
+		const tg3_mesh &mesh = model.meshes[node.mesh];
+		for (uint32_t primitiveIndex = 0; primitiveIndex < mesh.primitives_count; ++primitiveIndex)
 		{
+			const tg3_primitive &primitive = mesh.primitives[primitiveIndex];
+
 			// Only triangle lists with positions and an index buffer are supported for now
-			if (primitive.mode != TINYGLTF_MODE_TRIANGLES)
+			if (primitive.mode != TG3_MODE_TRIANGLES)
 			{
 				continue;
 			}
 
-			const auto positionAttribute = primitive.attributes.find("POSITION");
-			if (positionAttribute == primitive.attributes.end() || primitive.indices < 0)
+			const int32_t positionAttribute = findAttribute(primitive, "POSITION");
+			if (positionAttribute < 0 || primitive.indices < 0)
 			{
 				continue;
 			}
 
-			const tinygltf::Accessor &positionAccessor = model.accessors[positionAttribute->second];
-			const tinygltf::Accessor &indexAccessor = model.accessors[primitive.indices];
-			const tinygltf::Accessor *texCoordAccessor{ nullptr };
-			const auto texCoordAttribute = primitive.attributes.find("TEXCOORD_0");
-			if (texCoordAttribute != primitive.attributes.end())
+			const tg3_accessor &positionAccessor = model.accessors[positionAttribute];
+			const tg3_accessor &indexAccessor = model.accessors[primitive.indices];
+			const tg3_accessor *texCoordAccessor{ nullptr };
+			const int32_t texCoordAttribute = findAttribute(primitive, "TEXCOORD_0");
+			if (texCoordAttribute >= 0)
 			{
-				texCoordAccessor = &model.accessors[texCoordAttribute->second];
+				texCoordAccessor = &model.accessors[texCoordAttribute];
 			}
 
 			const uint32_t textureIndex = getBaseColorTextureSlot(model, primitive.material);
@@ -170,9 +196,9 @@ void collectNode(const tinygltf::Model &model, int32_t nodeIndex, const glm::mat
 		}
 	}
 
-	for (int32_t childIndex : node.children)
+	for (uint32_t i = 0; i < node.children_count; ++i)
 	{
-		collectNode(model, childIndex, worldMatrix, meshData);
+		collectNode(model, node.children[i], worldMatrix, meshData);
 	}
 }
 
@@ -203,39 +229,115 @@ void normalizeMesh(GltfMeshData &meshData)
 	}
 }
 
-/* The images come back decoded by tinygltf, in the order the asset declares them, which is what the shader indexes */
-std::vector<GltfTextureData> extractTextures(const tinygltf::Model &model)
+std::vector<unsigned char> readFile(const std::string &path)
+{
+	std::ifstream file(path, std::ios::binary | std::ios::ate);
+	if (!file.is_open())
+	{
+		LOGEANDABORT("Could not open glTF image file {}", path);
+	}
+
+	const std::streamsize size = file.tellg();
+	file.seekg(0, std::ios::beg);
+	std::vector<unsigned char> data(static_cast<size_t>(size));
+	if (size > 0 && !file.read(reinterpret_cast<char *>(data.data()), size))
+	{
+		LOGEANDABORT("Could not read glTF image file {}", path);
+	}
+	return data;
+}
+
+std::vector<unsigned char> decodeBase64(const char *data, size_t length)
+{
+	auto decode = [](char c) -> int {
+		if (c >= 'A' && c <= 'Z') return c - 'A';
+		if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+		if (c >= '0' && c <= '9') return c - '0' + 52;
+		if (c == '+') return 62;
+		if (c == '/') return 63;
+		return -1;
+	};
+
+	std::vector<unsigned char> out;
+	out.reserve(length * 3u / 4u);
+	int value = 0;
+	int bits = -8;
+	for (size_t i = 0; i < length; ++i)
+	{
+		if (data[i] == '=')
+		{
+			break;
+		}
+		const int digit = decode(data[i]);
+		if (digit < 0)
+		{
+			continue;
+		}
+		value = (value << 6) | digit;
+		bits += 6;
+		if (bits >= 0)
+		{
+			out.push_back(static_cast<unsigned char>((value >> bits) & 0xff));
+			bits -= 8;
+		}
+	}
+	return out;
+}
+
+std::vector<unsigned char> getImageBytes(const tg3_model &model, const tg3_image &image, const std::string &baseDir)
+{
+	if (image.buffer_view >= 0 && static_cast<uint32_t>(image.buffer_view) < model.buffer_views_count)
+	{
+		const tg3_buffer_view &bufferView = model.buffer_views[image.buffer_view];
+		const tg3_buffer &buffer = model.buffers[bufferView.buffer];
+		const uint8_t *data = buffer.data.data + bufferView.byte_offset;
+		return std::vector<unsigned char>(data, data + bufferView.byte_length);
+	}
+
+	const std::string uri = toStdString(image.uri);
+	if (tg3_is_data_uri(uri.data(), static_cast<uint32_t>(uri.size())))
+	{
+		const size_t comma = uri.find(',');
+		if (comma == std::string::npos)
+		{
+			LOGEANDABORT("Could not decode the data URI for glTF image {}", uri);
+		}
+		return decodeBase64(uri.data() + comma + 1, uri.size() - comma - 1);
+	}
+
+	return readFile(baseDir.empty() ? uri : baseDir + "/" + uri);
+}
+
+/* The images are decoded in the order the asset declares them, which is what the shader indexes */
+std::vector<GltfTextureData> extractTextures(const tg3_model &model, const std::string &baseDir)
 {
 	std::vector<GltfTextureData> textures;
-	textures.reserve(model.images.size());
+	textures.reserve(model.images_count);
 
-	for (const tinygltf::Image &image : model.images)
+	for (uint32_t i = 0; i < model.images_count; ++i)
 	{
-		if (image.bits != 8 || (image.component != 4 && image.component != 3))
+		const tg3_image &image = model.images[i];
+		const std::vector<unsigned char> bytes = getImageBytes(model, image, baseDir);
+
+		if (stbi_is_16_bit_from_memory(bytes.data(), static_cast<int>(bytes.size())))
 		{
-			LOGEANDABORT("The image {} is {}-bit with {} components, only 8-bit RGB and RGBA are supported", image.uri, image.bits, image.component);
+			LOGEANDABORT("The glTF image {} is 16-bit, only 8-bit RGB and RGBA are supported", toStdString(image.uri));
+		}
+
+		int width = 0;
+		int height = 0;
+		int channels = 0;
+		unsigned char *pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, &channels, 4);
+		if (!pixels)
+		{
+			LOGEANDABORT("Could not decode the glTF image {}", toStdString(image.uri));
 		}
 
 		GltfTextureData texture;
-		texture.width = to_u32(image.width);
-		texture.height = to_u32(image.height);
-
-		// Expand RGB to RGBA so every texel is 4 bytes and the copy can use one format for all textures
-		if (image.component == 4)
-		{
-			texture.pixels = image.image;
-		}
-		else
-		{
-			texture.pixels.resize(static_cast<size_t>(image.width) * image.height * 4u);
-			for (size_t texel = 0; texel < static_cast<size_t>(image.width) * image.height; ++texel)
-			{
-				texture.pixels[texel * 4u + 0u] = image.image[texel * 3u + 0u];
-				texture.pixels[texel * 4u + 1u] = image.image[texel * 3u + 1u];
-				texture.pixels[texel * 4u + 2u] = image.image[texel * 3u + 2u];
-				texture.pixels[texel * 4u + 3u] = 255u;
-			}
-		}
+		texture.width = static_cast<uint32_t>(width);
+		texture.height = static_cast<uint32_t>(height);
+		texture.pixels.assign(pixels, pixels + static_cast<size_t>(width) * height * 4u);
+		stbi_image_free(pixels);
 
 		textures.emplace_back(std::move(texture));
 	}
@@ -243,53 +345,61 @@ std::vector<GltfTextureData> extractTextures(const tinygltf::Model &model)
 	return textures;
 }
 
-
-
 } // namespace
 
 GltfAsset loadGltfAsset(const std::string &filePath)
 {
-	tinygltf::TinyGLTF loader;
-	tinygltf::Model model;
-	std::string error;
-	std::string warning;
+	tg3_model model{};
+	tg3_error_stack errors;
+	tg3_error_stack_init(&errors);
+	tg3_parse_options options;
+	tg3_parse_options_init(&options);
+	options.validate_indices = 1;
+	options.validate_ranges = 1;
 
-	const bool isBinary = filePath.size() >= 4 && filePath.compare(filePath.size() - 4, 4, ".glb") == 0;
-	const bool loaded = isBinary ? loader.LoadBinaryFromFile(&model, &error, &warning, filePath) : loader.LoadASCIIFromFile(&model, &error, &warning, filePath);
-
-	if (!warning.empty())
+	const tg3_error_code parseError = tg3_parse_file(&model, &errors, filePath.c_str(), static_cast<uint32_t>(filePath.size()), &options);
+	if (parseError != TG3_OK)
 	{
-		LOGW("tinygltf warning while loading {}: {}", filePath, warning);
-	}
-
-	if (!loaded)
-	{
-		LOGEANDABORT("Failed to load the glTF asset {}: {}", filePath, error);
+		logGltfErrors(errors, filePath);
+		tg3_model_free(&model);
+		tg3_error_stack_free(&errors);
+		LOGEANDABORT("Failed to load the glTF asset {}", filePath);
 	}
 
 	GltfAsset asset;
 	GltfMeshData &meshData = asset.mesh;
-	const int32_t sceneIndex = model.defaultScene >= 0 ? model.defaultScene : 0;
-	if (sceneIndex >= static_cast<int32_t>(model.scenes.size()))
+	const int32_t sceneIndex = model.default_scene >= 0 ? model.default_scene : 0;
+	if (model.scenes_count == 0 || static_cast<uint32_t>(sceneIndex) >= model.scenes_count)
 	{
+		tg3_model_free(&model);
+		tg3_error_stack_free(&errors);
 		LOGEANDABORT("The glTF asset {} does not define a scene", filePath);
 	}
 
-	for (int32_t nodeIndex : model.scenes[sceneIndex].nodes)
+	const tg3_scene &scene = model.scenes[sceneIndex];
+	for (uint32_t i = 0; i < scene.nodes_count; ++i)
 	{
-		collectNode(model, nodeIndex, glm::mat4(1.0f), meshData);
+		collectNode(model, scene.nodes[i], glm::mat4(1.0f), meshData);
 	}
 
 	if (meshData.indices.empty())
 	{
+		tg3_model_free(&model);
+		tg3_error_stack_free(&errors);
 		LOGEANDABORT("The glTF asset {} does not contain any indexed triangles", filePath);
 	}
 
 	normalizeMesh(meshData);
-	asset.textures = extractTextures(model);
+
+	const size_t separator = filePath.find_last_of("/\\");
+	const std::string baseDir = separator == std::string::npos ? std::string(".") : filePath.substr(0, separator);
+	asset.textures = extractTextures(model, baseDir);
 
 	LOGI("Loaded {} vertices, {} indices and {} textures from {}", meshData.vertices.size(), meshData.indices.size(),
 		asset.textures.size(), filePath);
+
+	tg3_model_free(&model);
+	tg3_error_stack_free(&errors);
 
 	return asset;
 }

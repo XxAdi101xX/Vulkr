@@ -1628,8 +1628,8 @@ void MainApp::createSwapchain()
 void MainApp::setupCamera()
 {
 	cameraController = std::make_unique<CameraController>(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height);
-	cameraController->getCamera()->setPerspectiveProjection(45.0f, swapchain->getProperties().imageExtent.width / (float)swapchain->getProperties().imageExtent.height, 0.1f, 100.0f);
-	cameraController->getCamera()->setView(glm::vec3(-24.5f, 19.1f, 1.9f), glm::vec3(-22.5f, 17.5f, 1.8f), glm::vec3(0.0f, 1.0f, 0.0f));
+	cameraController->getCamera()->setPerspectiveProjection(45.0f, swapchain->getProperties().imageExtent.width / (float)swapchain->getProperties().imageExtent.height, 0.1f, 500.0f);
+	cameraController->getCamera()->setView(glm::vec3(52.0f, 3.0f, 38.0f), glm::vec3(5.0f, 5.0f, -5.0f), glm::vec3(0.0f, 1.0f, 0.0f));
 }
 
 void MainApp::createMainRenderPass()
@@ -3854,17 +3854,30 @@ void MainApp::prepareParticleData()
 
 void MainApp::createDescriptorPool()
 {
-	std::vector<VkDescriptorPoolSize> poolSizes{}; // We are allocating more space than currenly used
-	poolSizes.resize(4);
-	poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	poolSizes[0].descriptorCount = 1000u;
-	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	poolSizes[1].descriptorCount = 1000u;
-	poolSizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	poolSizes[2].descriptorCount = 1000u;
-	poolSizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	poolSizes[3].descriptorCount = 1000u;
+	// Every glTF mesh node gets its own uniform buffer descriptor set, so size that count from the loaded scenes instead of guessing.
+	uint32_t gltfMeshNodeCount{ 0u };
+	uint32_t gltfMaterialCount{ 0u };
+	for (const GltfModelRenderingData &gltfModelRenderingData : gltfModelRenderingDataList)
+	{
+		for (const gltf::Node *node : gltfModelRenderingData.gltfModel.linearNodes)
+		{
+			if (node->mesh)
+			{
+				++gltfMeshNodeCount;
+			}
+		}
+		gltfMaterialCount += to_u32(gltfModelRenderingData.gltfModel.materials.size());
+	}
 
+	// Each material owns a five-sampler set, and the deferred path repeats those five arrays for every material in one set.
+	const uint32_t combinedImageSamplerCount{ gltfMaterialCount * 10u + to_u32(textureImageViews.size()) + 16u };
+
+	std::vector<VkDescriptorPoolSize> poolSizes{
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gltfMeshNodeCount + 16u },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000u },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000u },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, combinedImageSamplerCount },
+	};
 
 	uint32_t maxSets = 0u;
 	for (VkDescriptorPoolSize poolSize : poolSizes)
@@ -4552,18 +4565,11 @@ void MainApp::loadModels()
 
 	// TODO: some glTF files (maybe with skinning and rigging?) are deformed, this needs to be investigated
 	const std::vector<std::string> gltfModelFiles{
+		"Bistro.glb",
 		"DamagedHelmet.gltf",
-		"CesiumMan.glb",
-		"ClearcoatWicker.glb",
 		"MosquitoInAmber.glb",
 		"WaterBottle.glb",
-		"SciFiHelmet.gltf",
-		"the_odd_sphere.gltf",
-		"floor_stones_tilleable.gltf",
-		"flat_plane_ground_floor.gltf",
-		"cathedral.gltf",
-		//"SubwayStation.gtlf",
-		"Countryside.gltf"
+		"SciFiHelmet.gltf"
 	};
 
 	// Load obj files
@@ -4657,21 +4663,12 @@ void MainApp::createSceneInstances()
 	}
 
 	// Specify gltf instances
-	createGltfInstance("ClearcoatWicker.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ 1, 0, 1 }));
-	createGltfInstance("ClearcoatWicker.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ 1, 3, 0 }));
+	createGltfInstance("Bistro.glb", glm::mat4{ 1.0 });
 	createGltfInstance("DamagedHelmet.gltf", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -2, 3, 0 }));
 	createGltfInstance("MosquitoInAmber.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -4, 3, 0 }));
 	createGltfInstance("WaterBottle.glb", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(4.0)), glm::vec3{ -2, 2, 0 }));
 	//createGltfInstance("SciFiHelmet.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(4.0)), glm::vec3{ -2, 1, 0 }));
 	createGltfInstance("SciFiHelmet.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(2.0)), glm::vec3{ -2, 1, 0 }));
-	createGltfInstance("the_odd_sphere.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(1.0)), glm::vec3{ -2, 1, 0 }));
-	createGltfInstance("floor_stones_tilleable.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(0.1)), glm::vec3{ 0, 0, 0 }));
-	//createGltfInstance("flat_plane_ground_floor.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(0.1)), glm::vec3{ 0, 0, 0 }));
-
-	// TODO: Rendering some gltf/glb assets below using deferred rendering method shows that UV material indexing is not working, investigation is required.
-	createGltfInstance("Countryside.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(1.0)), glm::vec3{ 0, 4, 20 }));
-	//createGltfInstance("SubwayStation.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(1.0)), glm::vec3{ 0, 4, 20 }));
-	//createGltfInstance("cathedral.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(1.0)), glm::vec3{ 0, 4, 0 }));
 
 	if (gltfInstances.size() > maxGltfInstanceCount)
 	{

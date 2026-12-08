@@ -24,15 +24,7 @@
 
 #include "basisu_transcoder.h"
 
- // ERROR is already defined in wingdi.h and collides with a define in the Draco headers
-#if defined(_WIN32) && defined(ERROR) && defined(TINYGLTF_ENABLE_DRACO) 
-#undef ERROR
-#pragma message ("ERROR constant already defined, undefining")
-#endif
-
-#define TINYGLTF_NO_STB_IMAGE_WRITE
-
-#include "tiny_gltf.h"
+#include "tiny_gltf_v3.h"
 
 // Changing this value here also requires changing it in the vertex shader
 #define MAX_NUM_JOINTS 128u
@@ -84,7 +76,7 @@ struct Texture
 	VkSampler sampler;
 	void updateDescriptor();
 	void destroy();
-	void fromglTfImage(tinygltf::Image &gltfimage, std::string path, TextureSampler textureSampler, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue copyQueue);
+	void fromImage(const tg3_image &image, const tg3_model &model, std::string path, TextureSampler textureSampler, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue copyQueue);
 };
 
 struct Material
@@ -275,15 +267,15 @@ struct Model
 	std::string filePath;
 
 	void destroy(Device *device);
-	void loadNode(vulkr::gltf::Node *parent, const tinygltf::Node &node, uint32_t nodeIndex, const tinygltf::Model &model, LoaderInfo &loaderInfo, float globalscale);
-	void getNodeProps(const tinygltf::Node &node, const tinygltf::Model &model, size_t &vertexCount, size_t &indexCount);
-	void loadSkins(tinygltf::Model &gltfModel);
-	void loadTextures(tinygltf::Model &gltfModel, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue);
+	void loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t nodeIndex, const tg3_model &model, LoaderInfo &loaderInfo, float globalscale);
+	void getNodeProps(const tg3_node &node, const tg3_model &model, size_t &vertexCount, size_t &indexCount);
+	void loadSkins(const tg3_model &gltfModel);
+	void loadTextures(const tg3_model &gltfModel, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue);
 	VkSamplerAddressMode getVkWrapMode(int32_t wrapMode);
 	VkFilter getVkFilterMode(int32_t filterMode);
-	void loadTextureSamplers(tinygltf::Model &gltfModel);
-	void loadMaterials(tinygltf::Model &gltfModel);
-	void loadAnimations(tinygltf::Model &gltfModel);
+	void loadTextureSamplers(const tg3_model &gltfModel);
+	void loadMaterials(const tg3_model &gltfModel);
+	void loadAnimations(const tg3_model &gltfModel);
 	void loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale = 1.0f);
 	void drawNode(Node *node, VkCommandBuffer commandBuffer);
 	void draw(VkCommandBuffer commandBuffer);
