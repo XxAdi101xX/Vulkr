@@ -112,7 +112,7 @@ private:
 
 	std::unique_ptr<Buffer> createBuffer(const void *data, VkDeviceSize size, VkBufferUsageFlags usage);
 
-	std::unique_ptr<ImageView> createTexture(CommandBuffer &commandBuffer, const GltfTextureData &texture,
+	std::unique_ptr<ImageView> createTexture(CommandBuffer &commandBuffer, const DecodedTexture &texture,
 		std::vector<std::unique_ptr<Buffer>> &stagingBuffers);
 
 	void submitAndWait(CommandBuffer &commandBuffer);
@@ -166,7 +166,7 @@ private:
 	std::unique_ptr<DescriptorSet> m_textureSet{ nullptr };
 
 	/* Decoded images waiting to be uploaded; slot 0 is a white texel for vertices whose material has no texture */
-	std::vector<GltfTextureData> m_textureData;
+	std::vector<DecodedTexture> m_textureData;
 
 	/* Frustum planes and eye position the task shader culls against; the camera never moves in this app so it is uploaded once */
 	struct CullCamera

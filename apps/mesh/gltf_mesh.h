@@ -44,14 +44,14 @@ struct GltfVertex
 /* A flat indexed triangle mesh extracted from a glTF asset: every primitive of every mesh in the default scene is
    transformed into world space and merged, and the result is recentred and scaled to fit a unit cube so a fixed
    camera can frame it */
-struct GltfMeshData
+struct MergedMeshGeometry
 {
 	std::vector<GltfVertex> vertices;
 	std::vector<uint32_t> indices;
 };
 
 /* One decoded image of the asset, always expanded to RGBA8 */
-struct GltfTextureData
+struct DecodedTexture
 {
 	std::vector<unsigned char> pixels;
 	uint32_t width{ 0u };
@@ -60,13 +60,13 @@ struct GltfTextureData
 
 /* Everything a model needs from its asset: the merged geometry and the images its materials reference, in the order the
    asset declares them, so the image index doubles as the slot inside the model */
-struct GltfAsset
+struct MergedMeshAsset
 {
-	GltfMeshData mesh;
-	std::vector<GltfTextureData> textures;
+	MergedMeshGeometry mesh;
+	std::vector<DecodedTexture> textures;
 };
 
 /* Load a .gltf or .glb asset; aborts when the file cannot be read or holds no indexed triangles */
-GltfAsset loadGltfAsset(const std::string &filePath);
+MergedMeshAsset loadMergedMeshAsset(const std::string &filePath);
 
 } // namespace vulkr

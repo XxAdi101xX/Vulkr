@@ -134,7 +134,7 @@ uint32_t getBaseColorTextureSlot(const tg3_model &model, int32_t materialIndex)
 	return imageIndex >= 0 ? to_u32(imageIndex) : 0u;
 }
 
-void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &parentMatrix, GltfMeshData &meshData)
+void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &parentMatrix, MergedMeshGeometry &meshData)
 {
 	const tg3_node &node = model.nodes[nodeIndex];
 	const glm::mat4 worldMatrix = parentMatrix * getNodeMatrix(node);
@@ -149,7 +149,7 @@ void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &par
 			// Only triangle lists with positions and an index buffer are supported for now
 			if (primitive.mode != TG3_MODE_TRIANGLES)
 			{
-				continue;
+				LOGEANDABORT("glTF primitive mode {} is not supported; only triangle lists are supported", primitive.mode);
 			}
 
 			const int32_t positionAttribute = findAttribute(primitive, "POSITION");
@@ -203,7 +203,7 @@ void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &par
 }
 
 /* Recentre the mesh on the origin and scale it to fit a unit cube so a fixed camera can frame it */
-void normalizeMesh(GltfMeshData &meshData)
+void normalizeMesh(MergedMeshGeometry &meshData)
 {
 	if (meshData.vertices.empty())
 	{
@@ -309,9 +309,9 @@ std::vector<unsigned char> getImageBytes(const tg3_model &model, const tg3_image
 }
 
 /* The images are decoded in the order the asset declares them, which is what the shader indexes */
-std::vector<GltfTextureData> extractTextures(const tg3_model &model, const std::string &baseDir)
+std::vector<DecodedTexture> extractTextures(const tg3_model &model, const std::string &baseDir)
 {
-	std::vector<GltfTextureData> textures;
+	std::vector<DecodedTexture> textures;
 	textures.reserve(model.images_count);
 
 	for (uint32_t i = 0; i < model.images_count; ++i)
@@ -333,7 +333,7 @@ std::vector<GltfTextureData> extractTextures(const tg3_model &model, const std::
 			LOGEANDABORT("Could not decode the glTF image {}", toStdString(image.uri));
 		}
 
-		GltfTextureData texture;
+		DecodedTexture texture;
 		texture.width = static_cast<uint32_t>(width);
 		texture.height = static_cast<uint32_t>(height);
 		texture.pixels.assign(pixels, pixels + static_cast<size_t>(width) * height * 4u);
@@ -347,7 +347,7 @@ std::vector<GltfTextureData> extractTextures(const tg3_model &model, const std::
 
 } // namespace
 
-GltfAsset loadGltfAsset(const std::string &filePath)
+MergedMeshAsset loadMergedMeshAsset(const std::string &filePath)
 {
 	tg3_model model{};
 	tg3_error_stack errors;
@@ -366,8 +366,8 @@ GltfAsset loadGltfAsset(const std::string &filePath)
 		LOGEANDABORT("Failed to load the glTF asset {}", filePath);
 	}
 
-	GltfAsset asset;
-	GltfMeshData &meshData = asset.mesh;
+	MergedMeshAsset asset;
+	MergedMeshGeometry &meshData = asset.mesh;
 	const int32_t sceneIndex = model.default_scene >= 0 ? model.default_scene : 0;
 	if (model.scenes_count == 0 || static_cast<uint32_t>(sceneIndex) >= model.scenes_count)
 	{

@@ -148,13 +148,13 @@ void MeshApp::createModels()
 	static constexpr size_t kModelCount = std::size(kModelPaths);
 
 	// Slot 0 is a white texel, so a vertex whose material has no base colour map still samples something valid
-	m_textureData.emplace_back(GltfTextureData{ .pixels = std::vector<unsigned char>(4u, 255u), .width = 1u, .height = 1u });
+	m_textureData.emplace_back(DecodedTexture{ .pixels = std::vector<unsigned char>(4u, 255u), .width = 1u, .height = 1u });
 
 	m_models.reserve(kModelCount);
 
 	for (const char *modelPath : kModelPaths)
 	{
-		GltfAsset asset = loadGltfAsset(modelPath);
+		MergedMeshAsset asset = loadMergedMeshAsset(modelPath);
 
 		// Slots are shared by the whole scene, so this model's images start where the previous model's ended
 		const uint32_t firstTextureSlot = to_u32(m_textureData.size());
@@ -197,7 +197,7 @@ void MeshApp::createModels()
 		model.boundsAddress = getBufferAddress(*m_device, *model.boundsBuffer);
 
 		// The images are uploaded once every model is loaded, so the asset can be released here
-		for (GltfTextureData &texture : asset.textures)
+		for (DecodedTexture &texture : asset.textures)
 		{
 			m_textureData.emplace_back(std::move(texture));
 		}
@@ -301,7 +301,7 @@ void MeshApp::createTextures()
 	stagingBuffers.reserve(m_textureData.size());
 	m_textureViews.reserve(m_textureData.size());
 
-	for (const GltfTextureData &texture : m_textureData)
+	for (const DecodedTexture &texture : m_textureData)
 	{
 		m_textureViews.emplace_back(createTexture(commandBuffer, texture, stagingBuffers));
 	}
@@ -396,7 +396,7 @@ void MeshApp::createTextures()
 	m_textureData.shrink_to_fit();
 }
 
-std::unique_ptr<ImageView> MeshApp::createTexture(CommandBuffer &commandBuffer, const GltfTextureData &texture,
+std::unique_ptr<ImageView> MeshApp::createTexture(CommandBuffer &commandBuffer, const DecodedTexture &texture,
 	std::vector<std::unique_ptr<Buffer>> &stagingBuffers)
 {
 	const VkExtent3D extent{ texture.width, texture.height, 1u };

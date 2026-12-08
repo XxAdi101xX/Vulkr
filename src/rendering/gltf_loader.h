@@ -234,7 +234,13 @@ struct Animation
 	float end = std::numeric_limits<float>::min();
 };
 
-struct Model
+/*
+ * Full glTF scene loader for the rasterization and ray-tracing paths (vulkr_main).
+ *
+ * This class is not used for mesh shading. The mesh-shader app has its own flattened,
+ * meshlet-oriented asset loader in apps/mesh/gltf_mesh.h/.cpp.
+ */
+struct SceneAsset
 {
 	Device *device;
 

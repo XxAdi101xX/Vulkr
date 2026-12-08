@@ -302,7 +302,7 @@ enum PBRWorkflows { PBR_WORKFLOW_METALLIC_ROUGHNESS = 0, PBR_WORKFLOW_SPECULAR_G
 struct GltfModelRenderingData
 {
 	std::string filePath;
-	gltf::Model gltfModel;
+	gltf::SceneAsset gltfModel;
 	std::unique_ptr<Buffer> materialsBuffer;
 	std::unique_ptr<DescriptorSet> materialsBufferDescriptorSet;
 	uint32_t materialBufferOffset;

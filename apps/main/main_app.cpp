@@ -1355,7 +1355,7 @@ void MainApp::rasterizeGltf()
 	for (uint32_t index = 0u; index < gltfInstances.size(); index++)
 	{
 		GltfModelRenderingData &gltfModelRenderingData = gltfModelRenderingDataList[gltfInstances[index].modelIndex];
-		vulkr::gltf::Model &model = gltfModelRenderingData.gltfModel;
+		vulkr::gltf::SceneAsset &model = gltfModelRenderingData.gltfModel;
 
 		// Bind the vertex and index buffers if the instance model is different from the previous one (we always bind for the first one)
 		if (index == 0 || gltfInstances[index].modelIndex != lastModelIndex)
@@ -2535,7 +2535,7 @@ void MainApp::createPbrRasterizationPipeline()
 
 	VkVertexInputBindingDescription bindingDescription{};
 	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vulkr::gltf::Model::Vertex);
+	bindingDescription.stride = sizeof(vulkr::gltf::SceneAsset::Vertex);
 	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 	vertexInputState.bindingDescriptions.emplace_back(bindingDescription);
 
@@ -2544,43 +2544,43 @@ void MainApp::createPbrRasterizationPipeline()
 	positionAttributeDescription.location = 0;
 	positionAttributeDescription.binding = 0;
 	positionAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	positionAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, pos);
+	positionAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, pos);
 	// Normal at location 1
 	VkVertexInputAttributeDescription normalAttributeDescription;
 	normalAttributeDescription.location = 1;
 	normalAttributeDescription.binding = 0;
 	normalAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	normalAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, normal);
+	normalAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, normal);
 	// uv0 at location 2
 	VkVertexInputAttributeDescription uv0AttributeDescription;
 	uv0AttributeDescription.location = 2;
 	uv0AttributeDescription.binding = 0;
 	uv0AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, uv0);
+	uv0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv0);
 	// uv1 at location 3
 	VkVertexInputAttributeDescription uv1AttributeDescription;
 	uv1AttributeDescription.location = 3;
 	uv1AttributeDescription.binding = 0;
 	uv1AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv1AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, uv1);
+	uv1AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv1);
 	// joint0 at location 4
 	VkVertexInputAttributeDescription joint0AttributeDescription;
 	joint0AttributeDescription.location = 4;
 	joint0AttributeDescription.binding = 0;
 	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
-	joint0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, joint0);
+	joint0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, joint0);
 	// weight0 at location 5
 	VkVertexInputAttributeDescription weight0AttributeDescription;
 	weight0AttributeDescription.location = 5;
 	weight0AttributeDescription.binding = 0;
 	weight0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	weight0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, weight0);
+	weight0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, weight0);
 	// color at location 6
 	VkVertexInputAttributeDescription colorAttributeDescription;
 	colorAttributeDescription.location = 6;
 	colorAttributeDescription.binding = 0;
 	colorAttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	colorAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, color);
+	colorAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, color);
 
 	vertexInputState.attributeDescriptions.emplace_back(positionAttributeDescription);
 	vertexInputState.attributeDescriptions.emplace_back(normalAttributeDescription);
@@ -2706,7 +2706,7 @@ void MainApp::createMrtGeometryBufferPipeline()
 
 	VkVertexInputBindingDescription bindingDescription{};
 	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vulkr::gltf::Model::Vertex);
+	bindingDescription.stride = sizeof(vulkr::gltf::SceneAsset::Vertex);
 	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 	vertexInputState.bindingDescriptions.emplace_back(bindingDescription);
 
@@ -2715,43 +2715,43 @@ void MainApp::createMrtGeometryBufferPipeline()
 	positionAttributeDescription.location = 0;
 	positionAttributeDescription.binding = 0;
 	positionAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	positionAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, pos);
+	positionAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, pos);
 	// Normal at location 1
 	VkVertexInputAttributeDescription normalAttributeDescription;
 	normalAttributeDescription.location = 1;
 	normalAttributeDescription.binding = 0;
 	normalAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	normalAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, normal);
+	normalAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, normal);
 	// uv0 at location 2
 	VkVertexInputAttributeDescription uv0AttributeDescription;
 	uv0AttributeDescription.location = 2;
 	uv0AttributeDescription.binding = 0;
 	uv0AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, uv0);
+	uv0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv0);
 	// uv1 at location 3
 	VkVertexInputAttributeDescription uv1AttributeDescription;
 	uv1AttributeDescription.location = 3;
 	uv1AttributeDescription.binding = 0;
 	uv1AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv1AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, uv1);
+	uv1AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv1);
 	// joint0 at location 4
 	VkVertexInputAttributeDescription joint0AttributeDescription;
 	joint0AttributeDescription.location = 4;
 	joint0AttributeDescription.binding = 0;
 	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
-	joint0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, joint0);
+	joint0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, joint0);
 	// weight0 at location 5
 	VkVertexInputAttributeDescription weight0AttributeDescription;
 	weight0AttributeDescription.location = 5;
 	weight0AttributeDescription.binding = 0;
 	weight0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	weight0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, weight0);
+	weight0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, weight0);
 	// color at location 6
 	VkVertexInputAttributeDescription colorAttributeDescription;
 	colorAttributeDescription.location = 6;
 	colorAttributeDescription.binding = 0;
 	colorAttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	colorAttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, color);
+	colorAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, color);
 
 	vertexInputState.attributeDescriptions.emplace_back(positionAttributeDescription);
 	vertexInputState.attributeDescriptions.emplace_back(normalAttributeDescription);

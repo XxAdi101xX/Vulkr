@@ -1495,8 +1495,8 @@ void AnimationSampler::weights(size_t index, float time, vulkr::gltf::Node *node
 	}
 }
 
-// Model
-void Model::destroy(vulkr::Device *device)
+// SceneAsset
+void SceneAsset::destroy(vulkr::Device *device)
 {
 	vertexBuffer.reset();
 	indexBuffer.reset();
@@ -1524,7 +1524,7 @@ void Model::destroy(vulkr::Device *device)
 	skins.resize(0);
 };
 
-void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t nodeIndex, const tg3_model &model, LoaderInfo &loaderInfo, float globalscale)
+void SceneAsset::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t nodeIndex, const tg3_model &model, LoaderInfo &loaderInfo, float globalscale)
 {
 	(void)globalscale;
 
@@ -1565,7 +1565,12 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 		const tg3_mesh &mesh = model.meshes[node.mesh];
 		Mesh *newMesh = new Mesh(device, newNode->matrix);
 
-		const uint32_t meshTargetCount = mesh.primitives_count > 0 ? std::min<uint32_t>(mesh.primitives[0].targets_count, MAX_MORPH_TARGETS) : 0u;
+		if (mesh.primitives_count > 0 && mesh.primitives[0].targets_count > MAX_MORPH_TARGETS)
+		{
+			LOGEANDABORT("glTF mesh {} has {} morph targets, but the engine arbitarily supports at most {}", toStdString(mesh.name), mesh.primitives[0].targets_count, MAX_MORPH_TARGETS);
+		}
+
+		const uint32_t meshTargetCount = mesh.primitives_count > 0 ? mesh.primitives[0].targets_count : 0u;
 		newMesh->uniformBlock.morphTargetCount = meshTargetCount;
 		const double *defaultMorphWeights = node.weights_count > 0 ? node.weights : mesh.weights;
 		const uint32_t defaultMorphWeightCount = node.weights_count > 0 ? node.weights_count : mesh.weights_count;
@@ -1577,6 +1582,11 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 		for (uint32_t j = 0; j < mesh.primitives_count; ++j)
 		{
 			const tg3_primitive &primitive = mesh.primitives[j];
+			if (primitive.mode != TG3_MODE_TRIANGLES)
+			{
+				LOGEANDABORT("glTF primitive mode {} is not supported; only triangle lists are supported. An enhancement is required.", primitive.mode);
+			}
+
 			uint32_t vertexStart = static_cast<uint32_t>(loaderInfo.vertexPos);
 			uint32_t indexStart = static_cast<uint32_t>(loaderInfo.indexPos);
 			uint32_t indexCount = 0;
@@ -1656,7 +1666,11 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 
 			// Store the primitive's morph target deltas in the model-wide morph buffer and let the
 			// vertex shader blend them with the node's runtime weights.
-			const uint32_t primitiveTargetCount = std::min<uint32_t>(primitive.targets_count, newMesh->uniformBlock.morphTargetCount);
+			if (primitive.targets_count > MAX_MORPH_TARGETS)
+			{
+				LOGEANDABORT("glTF primitive has {} morph targets, but the engine currently supports at most {}. We need to increase the value.", primitive.targets_count, MAX_MORPH_TARGETS);
+			}
+			const uint32_t primitiveTargetCount = primitive.targets_count;
 			const uint32_t morphTargetBase = static_cast<uint32_t>(loaderInfo.morphTargetData.size());
 			for (uint32_t targetIndex = 0; targetIndex < primitiveTargetCount; ++targetIndex)
 			{
@@ -1751,7 +1765,7 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 	linearNodes.push_back(newNode);
 }
 
-void Model::getNodeProps(const tg3_node &node, const tg3_model &model, size_t &vertexCount, size_t &indexCount)
+void SceneAsset::getNodeProps(const tg3_node &node, const tg3_model &model, size_t &vertexCount, size_t &indexCount)
 {
 	for (uint32_t i = 0; i < node.children_count; ++i)
 	{
@@ -1777,7 +1791,7 @@ void Model::getNodeProps(const tg3_node &node, const tg3_model &model, size_t &v
 	}
 }
 
-void Model::loadSkins(const tg3_model &gltfModel)
+void SceneAsset::loadSkins(const tg3_model &gltfModel)
 {
 	for (uint32_t skinIndex = 0; skinIndex < gltfModel.skins_count; ++skinIndex)
 	{
@@ -1832,15 +1846,14 @@ void Model::loadSkins(const tg3_model &gltfModel)
 
 		if (newSkin->joints.size() > MAX_NUM_JOINTS)
 		{
-			std::cerr << "[WARNING] Skin " << newSkin->name << " has " << newSkin->joints.size() << " joints, which is higher than the supported maximum of " << MAX_NUM_JOINTS << "\n";
-			std::cerr << "[WARNING] glTF scene may display wrong/incomplete\n";
+			LOGEANDABORT("glTF skin {} has {} joints, but the engine supports at most {}. We need to increase the value.", newSkin->name, newSkin->joints.size(), MAX_NUM_JOINTS);
 		}
 
 		skins.push_back(newSkin);
 	}
 }
 
-void Model::loadTextures(const tg3_model &gltfModel, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue)
+void SceneAsset::loadTextures(const tg3_model &gltfModel, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue)
 {
 	for (uint32_t textureIndex = 0; textureIndex < gltfModel.textures_count; ++textureIndex)
 	{
@@ -1880,7 +1893,7 @@ void Model::loadTextures(const tg3_model &gltfModel, vulkr::Device *device, vulk
 	}
 }
 
-VkSamplerAddressMode Model::getVkWrapMode(int32_t wrapMode)
+VkSamplerAddressMode SceneAsset::getVkWrapMode(int32_t wrapMode)
 {
 	switch (wrapMode)
 	{
@@ -1897,7 +1910,7 @@ VkSamplerAddressMode Model::getVkWrapMode(int32_t wrapMode)
 	return VK_SAMPLER_ADDRESS_MODE_REPEAT;
 }
 
-VkFilter Model::getVkFilterMode(int32_t filterMode)
+VkFilter SceneAsset::getVkFilterMode(int32_t filterMode)
 {
 	switch (filterMode)
 	{
@@ -1920,7 +1933,7 @@ VkFilter Model::getVkFilterMode(int32_t filterMode)
 	return VK_FILTER_NEAREST;
 }
 
-void Model::loadTextureSamplers(const tg3_model &gltfModel)
+void SceneAsset::loadTextureSamplers(const tg3_model &gltfModel)
 {
 	for (uint32_t i = 0; i < gltfModel.samplers_count; ++i)
 	{
@@ -1935,7 +1948,7 @@ void Model::loadTextureSamplers(const tg3_model &gltfModel)
 	}
 }
 
-void Model::loadMaterials(const tg3_model &gltfModel)
+void SceneAsset::loadMaterials(const tg3_model &gltfModel)
 {
 	for (uint32_t i = 0; i < gltfModel.materials_count; ++i)
 	{
@@ -2055,7 +2068,7 @@ void Model::loadMaterials(const tg3_model &gltfModel)
 	materials.push_back(defaultMaterial);
 }
 
-void Model::loadAnimations(const tg3_model &gltfModel)
+void SceneAsset::loadAnimations(const tg3_model &gltfModel)
 {
 	for (uint32_t animationIndex = 0; animationIndex < gltfModel.animations_count; ++animationIndex)
 	{
@@ -2175,7 +2188,7 @@ void Model::loadAnimations(const tg3_model &gltfModel)
 	}
 }
 
-void Model::loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale)
+void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale)
 {
 	(void)scale;
 	this->device = device;
@@ -2407,7 +2420,7 @@ void Model::loadFromFile(std::string filename, vulkr::Device *device, vulkr::Com
 	getSceneDimensions();
 }
 
-void Model::drawNode(Node *node, VkCommandBuffer commandBuffer)
+void SceneAsset::drawNode(Node *node, VkCommandBuffer commandBuffer)
 {
 	if (node->mesh)
 	{
@@ -2422,7 +2435,7 @@ void Model::drawNode(Node *node, VkCommandBuffer commandBuffer)
 	}
 }
 
-void Model::draw(VkCommandBuffer commandBuffer)
+void SceneAsset::draw(VkCommandBuffer commandBuffer)
 {
 	const VkDeviceSize offsets[1] = { 0 };
 	VkBuffer vertexBuffers[] = { vertexBuffer->getHandle() };
@@ -2434,7 +2447,7 @@ void Model::draw(VkCommandBuffer commandBuffer)
 	}
 }
 
-void Model::calculateBoundingBox(Node *node, Node *parent)
+void SceneAsset::calculateBoundingBox(Node *node, Node *parent)
 {
 	BoundingBox parentBvh = parent ? parent->bvh : BoundingBox(dimensions.min, dimensions.max);
 
@@ -2461,7 +2474,7 @@ void Model::calculateBoundingBox(Node *node, Node *parent)
 	}
 }
 
-void Model::getSceneDimensions()
+void SceneAsset::getSceneDimensions()
 {
 	// Calculate binary volume hierarchy for all nodes in the scene
 	for (auto node : linearNodes)
@@ -2488,7 +2501,7 @@ void Model::getSceneDimensions()
 	aabb[3][2] = dimensions.min[2];
 }
 
-void Model::updateAnimation(uint32_t index, float time)
+void SceneAsset::updateAnimation(uint32_t index, float time)
 {
 	if (animations.empty())
 	{
@@ -2547,7 +2560,7 @@ void Model::updateAnimation(uint32_t index, float time)
 	}
 }
 
-Node *Model::findNode(Node *parent, uint32_t index)
+Node *SceneAsset::findNode(Node *parent, uint32_t index)
 {
 	Node *nodeFound = nullptr;
 	if (parent->index == index)
@@ -2565,7 +2578,7 @@ Node *Model::findNode(Node *parent, uint32_t index)
 	return nodeFound;
 }
 
-Node *Model::nodeFromIndex(uint32_t index)
+Node *SceneAsset::nodeFromIndex(uint32_t index)
 {
 	Node *nodeFound = nullptr;
 	for (auto &node : nodes)
