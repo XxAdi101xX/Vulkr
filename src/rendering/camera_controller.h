@@ -52,7 +52,7 @@ public:
 	void resetInput();
 private:
 	/* Movement is measured in multiples of the distance to the orbit pivot, so it feels the same when zoomed in or out */
-	static constexpr float keyboardMoveSpeed{ 4.5f };
+	static constexpr float keyboardMoveSpeed{ 1.5f };
 
 	/* Velocity approaches the target exponentially; higher values make starting and stopping snappier */
 	static constexpr float keyboardResponse{ 9.0f };
