@@ -4,12 +4,13 @@
 
 #include "../common.glsl"
 #define MAX_NUM_JOINTS 128
+#define MAX_MORPH_TARGETS 16
 
 layout (location = 0) in vec3 inPos;
 layout (location = 1) in vec3 inNormal;
 layout (location = 2) in vec2 inUV0;
 layout (location = 3) in vec2 inUV1;
-layout (location = 4) in vec4 inJoint0;
+layout (location = 4) in uvec4 inJoint0;
 layout (location = 5) in vec4 inWeight0;
 layout (location = 6) in vec4 inColor0;
 
@@ -26,8 +27,26 @@ layout(std140, set = 1, binding = 1) readonly buffer CurrentFrameGltfInstanceBuf
 layout (set = 2, binding = 0) uniform UBONode {
 	mat4 matrix;
 	mat4 jointMatrix[MAX_NUM_JOINTS];
-	float jointCount;
+	uint jointCount;
+	int index;
+	vec4 morphWeights[MAX_MORPH_TARGETS / 4];
+	int morphTargetCount;
 } node;
+
+struct MorphTargetVertexData
+{
+	vec4 position;
+	vec4 normal;
+};
+
+layout (set = 2, binding = 1) readonly buffer MorphTargetBuffer {
+	MorphTargetVertexData morphTargets[];
+} morphTargetBuffer;
+
+layout (push_constant) uniform PushConstants {
+	uvec4 morphInfo;
+	int materialIndex;
+} pushConstants;
 
 layout (location = 0) out vec3 outWorldPos;
 layout (location = 1) out vec3 outNormal;
@@ -41,8 +60,18 @@ void main()
 
 	outColor0 = inColor0;
 
+	vec3 morphPosition = inPos;
+	vec3 morphNormal = inNormal;
+	for (uint i = 0u; i < pushConstants.morphInfo.w; ++i)
+	{
+		const MorphTargetVertexData target = morphTargetBuffer.morphTargets[pushConstants.morphInfo.x + i * pushConstants.morphInfo.y + (uint(gl_VertexIndex) - pushConstants.morphInfo.z)];
+		const float weight = node.morphWeights[i >> 2][i & 3u];
+		morphPosition += target.position.xyz * weight;
+		morphNormal += target.normal.xyz * weight;
+	}
+
 	vec4 locPos;
-	if (node.jointCount > 0.0) {
+	if (node.jointCount > 0u) {
 		// Mesh is skinned
 		mat4 skinMat = 
 			inWeight0.x * node.jointMatrix[int(inJoint0.x)] +
@@ -50,11 +79,11 @@ void main()
 			inWeight0.z * node.jointMatrix[int(inJoint0.z)] +
 			inWeight0.w * node.jointMatrix[int(inJoint0.w)];
 
-		locPos = modelMatrix * node.matrix * skinMat * vec4(inPos, 1.0);
-		outNormal = normalize(transpose(inverse(mat3(modelMatrix * node.matrix * skinMat))) * inNormal);
+		locPos = modelMatrix * node.matrix * skinMat * vec4(morphPosition, 1.0);
+		outNormal = normalize(transpose(inverse(mat3(modelMatrix * node.matrix * skinMat))) * morphNormal);
 	} else {
-		locPos = modelMatrix * node.matrix * vec4(inPos, 1.0);
-		outNormal = normalize(transpose(inverse(mat3(modelMatrix * node.matrix))) * inNormal);
+		locPos = modelMatrix * node.matrix * vec4(morphPosition, 1.0);
+		outNormal = normalize(transpose(inverse(mat3(modelMatrix * node.matrix))) * morphNormal);
 	}
 
 	outWorldPos = locPos.xyz / locPos.w;

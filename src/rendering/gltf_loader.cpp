@@ -1180,7 +1180,7 @@ void Texture::fromImage(const tg3_image &gltfImage, const tg3_model &model, std:
 }
 
 // Primitive
-Primitive::Primitive(uint32_t firstIndex, uint32_t indexCount, uint32_t vertexCount, Material &material) : firstIndex(firstIndex), indexCount(indexCount), vertexCount(vertexCount), material(material)
+Primitive::Primitive(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex, uint32_t vertexCount, Material &material) : firstIndex(firstIndex), indexCount(indexCount), firstVertex(firstVertex), vertexCount(vertexCount), material(material)
 {
 	hasIndices = indexCount > 0;
 };
@@ -1286,7 +1286,14 @@ void Node::update()
 		}
 		else
 		{
+			mesh->uniformBlock.matrix = m;
 			mesh->uniformBuffer.buffer->update(&m, sizeof(m));
+
+			if (mesh->uniformBlock.morphTargetCount > 0)
+			{
+				const size_t morphWeightOffset = reinterpret_cast<const uint8_t *>(&mesh->uniformBlock.morphWeights) - reinterpret_cast<const uint8_t *>(&mesh->uniformBlock);
+				mesh->uniformBuffer.buffer->update(mesh->uniformBlock.morphWeights, sizeof(mesh->uniformBlock.morphWeights), morphWeightOffset);
+			}
 		}
 	}
 
@@ -1429,11 +1436,71 @@ void AnimationSampler::rotate(size_t index, float time, vulkr::gltf::Node *node)
 	}
 }
 
+// Applies a morph target weight channel to the node's mesh.
+void AnimationSampler::weights(size_t index, float time, vulkr::gltf::Node *node, uint32_t weightCount)
+{
+	if (!node || !node->mesh || weightCount == 0)
+	{
+		return;
+	}
+
+	weightCount = std::min<uint32_t>(weightCount, std::min<uint32_t>(MAX_MORPH_TARGETS, node->mesh->uniformBlock.morphTargetCount));
+	if (weightCount == 0)
+	{
+		return;
+	}
+
+	if (interpolation == AnimationSampler::InterpolationType::STEP || interpolation == AnimationSampler::InterpolationType::LINEAR)
+	{
+		const size_t current = index * weightCount;
+		const size_t next = (index + 1) * weightCount;
+		if (next + weightCount > outputs.size())
+		{
+			return;
+		}
+
+		const float u = interpolation == AnimationSampler::InterpolationType::STEP
+			? 0.0f
+			: std::clamp((time - inputs[index]) / (inputs[index + 1] - inputs[index]), 0.0f, 1.0f);
+		for (uint32_t targetIndex = 0; targetIndex < weightCount; ++targetIndex)
+		{
+			node->mesh->uniformBlock.morphWeights[targetIndex / 4][targetIndex % 4] = glm::mix(outputs[current + targetIndex], outputs[next + targetIndex], u);
+		}
+		return;
+	}
+
+	// CUBICSPLINE stores inTangent, value, outTangent per target for every keyframe.
+	const size_t current = index * 3 * weightCount;
+	const size_t next = (index + 1) * 3 * weightCount;
+	if (next + 3 * weightCount > outputs.size())
+	{
+		return;
+	}
+
+	const float delta = inputs[index + 1] - inputs[index];
+	const float t = std::clamp((time - inputs[index]) / delta, 0.0f, 1.0f);
+	const float t2 = t * t;
+	const float t3 = t2 * t;
+	for (uint32_t targetIndex = 0; targetIndex < weightCount; ++targetIndex)
+	{
+		const float p0 = outputs[current + weightCount + targetIndex];
+		const float m0 = delta * outputs[current + targetIndex];
+		const float p1 = outputs[next + weightCount + targetIndex];
+		const float m1 = delta * outputs[next + 2 * weightCount + targetIndex];
+		node->mesh->uniformBlock.morphWeights[targetIndex / 4][targetIndex % 4] =
+			((2.0f * t3 - 3.0f * t2 + 1.0f) * p0) +
+			((t3 - 2.0f * t2 + t) * m0) +
+			((-2.0f * t3 + 3.0f * t2) * p1) +
+			((t3 - t2) * m1);
+	}
+}
+
 // Model
 void Model::destroy(vulkr::Device *device)
 {
 	vertexBuffer.reset();
 	indexBuffer.reset();
+	morphTargetBuffer.reset();
 
 	for (auto texture : textures)
 	{
@@ -1497,6 +1564,15 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 	{
 		const tg3_mesh &mesh = model.meshes[node.mesh];
 		Mesh *newMesh = new Mesh(device, newNode->matrix);
+
+		const uint32_t meshTargetCount = mesh.primitives_count > 0 ? std::min<uint32_t>(mesh.primitives[0].targets_count, MAX_MORPH_TARGETS) : 0u;
+		newMesh->uniformBlock.morphTargetCount = meshTargetCount;
+		const double *defaultMorphWeights = node.weights_count > 0 ? node.weights : mesh.weights;
+		const uint32_t defaultMorphWeightCount = node.weights_count > 0 ? node.weights_count : mesh.weights_count;
+		for (uint32_t targetIndex = 0; targetIndex < meshTargetCount; ++targetIndex)
+		{
+			newMesh->uniformBlock.morphWeights[targetIndex / 4][targetIndex % 4] = targetIndex < defaultMorphWeightCount ? static_cast<float>(defaultMorphWeights[targetIndex]) : 0.0f;
+		}
 
 		for (uint32_t j = 0; j < mesh.primitives_count; ++j)
 		{
@@ -1578,18 +1654,12 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 				loaderInfo.vertexPos++;
 			}
 
-			// Consume morph targets with the node's or mesh's default weights. The renderer does not play
-			// glTF animation yet, so weight animation channels are not applied here.
-			const double *morphWeights = node.weights_count > 0 ? node.weights : mesh.weights;
-			const uint32_t morphWeightCount = node.weights_count > 0 ? node.weights_count : mesh.weights_count;
-			for (uint32_t targetIndex = 0; targetIndex < primitive.targets_count; ++targetIndex)
+			// Store the primitive's morph target deltas in the model-wide morph buffer and let the
+			// vertex shader blend them with the node's runtime weights.
+			const uint32_t primitiveTargetCount = std::min<uint32_t>(primitive.targets_count, newMesh->uniformBlock.morphTargetCount);
+			const uint32_t morphTargetBase = static_cast<uint32_t>(loaderInfo.morphTargetData.size());
+			for (uint32_t targetIndex = 0; targetIndex < primitiveTargetCount; ++targetIndex)
 			{
-				const double weight = targetIndex < morphWeightCount ? morphWeights[targetIndex] : 0.0;
-				if (weight == 0.0)
-				{
-					continue;
-				}
-
 				const tg3_str_int_pair *targetAttributes = primitive.targets[targetIndex];
 				const uint32_t targetAttributeCount = primitive.target_attribute_counts[targetIndex];
 				const auto findTargetAttribute = [&](const char *name) -> int32_t {
@@ -1604,25 +1674,22 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 				};
 
 				const int32_t targetPosition = findTargetAttribute("POSITION");
-				if (targetPosition >= 0 && static_cast<uint32_t>(targetPosition) < model.accessors_count)
-				{
-					const AccessorReader reader = makeAccessorReader(model, model.accessors[targetPosition]);
-					const uint32_t targetVertexCount = static_cast<uint32_t>(std::min<uint64_t>(vertexCount, reader.count));
-					for (uint32_t v = 0; v < targetVertexCount; ++v)
-					{
-						loaderInfo.vertexBuffer[vertexStart + v].pos += glm::vec3(reader.readVec4(v)) * static_cast<float>(weight);
-					}
-				}
-
 				const int32_t targetNormal = findTargetAttribute("NORMAL");
-				if (targetNormal >= 0 && static_cast<uint32_t>(targetNormal) < model.accessors_count)
+				const AccessorReader positionReader = targetPosition >= 0 && static_cast<uint32_t>(targetPosition) < model.accessors_count ? makeAccessorReader(model, model.accessors[targetPosition]) : AccessorReader{};
+				const AccessorReader normalReader = targetNormal >= 0 && static_cast<uint32_t>(targetNormal) < model.accessors_count ? makeAccessorReader(model, model.accessors[targetNormal]) : AccessorReader{};
+
+				for (uint32_t v = 0; v < vertexCount; ++v)
 				{
-					const AccessorReader reader = makeAccessorReader(model, model.accessors[targetNormal]);
-					const uint32_t targetVertexCount = static_cast<uint32_t>(std::min<uint64_t>(vertexCount, reader.count));
-					for (uint32_t v = 0; v < targetVertexCount; ++v)
+					MorphTargetVertex targetVertex{};
+					if (positionReader.valid && v < positionReader.count)
 					{
-						loaderInfo.vertexBuffer[vertexStart + v].normal += glm::vec3(reader.readVec4(v)) * static_cast<float>(weight);
+						targetVertex.position = positionReader.readVec4(v);
 					}
+					if (normalReader.valid && v < normalReader.count)
+					{
+						targetVertex.normal = normalReader.readVec4(v);
+					}
+					loaderInfo.morphTargetData.push_back(targetVertex);
 				}
 			}
 
@@ -1650,7 +1717,8 @@ void Model::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint32_t n
 			}
 
 			Material &primitiveMaterial = (primitive.material >= 0 && static_cast<uint32_t>(primitive.material) < materials.size()) ? materials[primitive.material] : materials.back();
-			Primitive *newPrimitive = new Primitive(indexStart, indexCount, vertexCount, primitiveMaterial);
+			Primitive *newPrimitive = new Primitive(indexStart, indexCount, vertexStart, vertexCount, primitiveMaterial);
+			newPrimitive->morphInfo = glm::uvec4(morphTargetBase, vertexCount, vertexStart, primitiveTargetCount);
 			if (posMin.x <= posMax.x)
 			{
 				newPrimitive->setBoundingBox(posMin, posMax);
@@ -2078,8 +2146,7 @@ void Model::loadAnimations(const tg3_model &gltfModel)
 			}
 			else if (tg3_str_equals_cstr(source.target.path, "weights"))
 			{
-				std::cout << "weights not yet supported, skipping channel" << std::endl;
-				continue;
+				channel.path = AnimationChannel::PathType::WEIGHTS;
 			}
 			else
 			{
@@ -2091,6 +2158,14 @@ void Model::loadAnimations(const tg3_model &gltfModel)
 			if (!channel.node)
 			{
 				continue;
+			}
+			if (channel.path == AnimationChannel::PathType::WEIGHTS)
+			{
+				channel.weightCount = channel.node->mesh ? channel.node->mesh->uniformBlock.morphTargetCount : 0;
+				if (channel.weightCount == 0)
+				{
+					continue;
+				}
 			}
 
 			animation.channels.push_back(channel);
@@ -2292,6 +2367,43 @@ void Model::loadFromFile(std::string filename, vulkr::Device *device, vulkr::Com
 	delete[] loaderInfo.vertexBuffer;
 	delete[] loaderInfo.indexBuffer;
 
+	// Upload the per-primitive morph target deltas. A one-element zero buffer keeps the node descriptor
+	// binding valid for models that have no morph targets.
+	{
+		morphTargetVertexCount = static_cast<uint32_t>(loaderInfo.morphTargetData.size());
+		const VkDeviceSize morphBufferSize = std::max<size_t>(loaderInfo.morphTargetData.size(), 1u) * sizeof(MorphTargetVertex);
+
+		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		bufferInfo.size = morphBufferSize;
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+		VmaAllocationCreateInfo memoryInfo{};
+		memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+
+		std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		if (loaderInfo.morphTargetData.empty())
+		{
+			const MorphTargetVertex zero{};
+			stagingBuffer->update(reinterpret_cast<const uint8_t *>(&zero), sizeof(zero));
+		}
+		else
+		{
+			stagingBuffer->update(reinterpret_cast<const uint8_t *>(loaderInfo.morphTargetData.data()), loaderInfo.morphTargetData.size() * sizeof(MorphTargetVertex));
+		}
+
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+		morphTargetBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+
+		std::unique_ptr<CommandBuffer> morphCopyCommandBuffer = std::make_unique<CommandBuffer>(*commandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+		morphCopyCommandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+		VkBufferCopy copyRegion{};
+		copyRegion.size = morphBufferSize;
+		vkCmdCopyBuffer(morphCopyCommandBuffer->getHandle(), stagingBuffer->getHandle(), morphTargetBuffer->getHandle(), 1, &copyRegion);
+		flushCommandBuffer(device, morphCopyCommandBuffer.get(), transferQueue);
+	}
+
 	getSceneDimensions();
 }
 
@@ -2416,6 +2528,9 @@ void Model::updateAnimation(uint32_t index, float time)
 						break;
 					case AnimationChannel::PathType::ROTATION:
 						sampler.rotate(i, time, channel.node);
+						break;
+					case AnimationChannel::PathType::WEIGHTS:
+						sampler.weights(i, time, channel.node, channel.weightCount);
 						break;
 					}
 					updated = true;

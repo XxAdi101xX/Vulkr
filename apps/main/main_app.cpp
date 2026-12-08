@@ -23,6 +23,7 @@
 #include "main_app.h"
 #include "platform/platform.h"
 
+#include <cmath>
 #include <thread>
 
  // TODO move this into raytracing helpers file when it's created
@@ -398,6 +399,7 @@ void MainApp::update()
 	}
 	drawImGuiInterface();
 	animateWusonInstances();
+	updateGltfAnimations(getDeltaTime());
 	dataUpdatePerFrame();
 
 	if (activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
@@ -1295,6 +1297,7 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 				gltfPushConstants.materialIndex = primitive->material.index;
 				gltfPushConstants.lightCount = static_cast<int>(sceneLights.size());
 				gltfPushConstants.jitter = taaPushConstants.jitter;
+				gltfPushConstants.morphInfo = primitive->morphInfo;
 				vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(GltfPushConstants), &gltfPushConstants);
 			}
 			else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
@@ -1306,6 +1309,7 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 					node->mesh->uniformBuffer.descriptorSet,
 				};
 
+				mrtGeometryBufferPushConstants.morphInfo = primitive->morphInfo;
 				mrtGeometryBufferPushConstants.materialIndex = gltfModelRenderingData.materialBufferOffset + primitive->material.index;
 				vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(MrtGeometryBufferPushConstants), &mrtGeometryBufferPushConstants);
 			}
@@ -1318,7 +1322,7 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 			}
 			else
 			{
-				vkCmdDraw(frameData.commandBuffers[currentFrame][0]->getHandle(), primitive->vertexCount, 1, 0, 0);
+				vkCmdDraw(frameData.commandBuffers[currentFrame][0]->getHandle(), primitive->vertexCount, 1, primitive->firstVertex, instanceIndex);
 			}
 		}
 	}
@@ -1451,6 +1455,40 @@ void MainApp::initializeBufferData()
 	}
 	gltfInstanceBuffer->unmap();
 	gltfInstanceBuffer->flush();
+}
+
+void MainApp::updateGltfAnimations(float deltaTime)
+{
+	for (GltfModelRenderingData &modelData : gltfModelRenderingDataList)
+	{
+		std::vector<gltf::Animation> &animations = modelData.gltfModel.animations;
+		if (animations.empty())
+		{
+			continue;
+		}
+
+		if (modelData.activeAnimationIndex >= animations.size())
+		{
+			modelData.activeAnimationIndex = 0;
+		}
+
+		const gltf::Animation &animation = animations[modelData.activeAnimationIndex];
+		if (animation.start > animation.end)
+		{
+			continue;
+		}
+
+		const float duration = animation.end - animation.start;
+		if (duration > 0.0f)
+		{
+			modelData.animationTime = std::fmod(modelData.animationTime + deltaTime, duration);
+			modelData.gltfModel.updateAnimation(modelData.activeAnimationIndex, animation.start + modelData.animationTime);
+		}
+		else
+		{
+			modelData.gltfModel.updateAnimation(modelData.activeAnimationIndex, animation.start);
+		}
+	}
 }
 
 void MainApp::dataUpdatePerFrame()
@@ -1629,7 +1667,7 @@ void MainApp::setupCamera()
 {
 	cameraController = std::make_unique<CameraController>(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height);
 	cameraController->getCamera()->setPerspectiveProjection(45.0f, swapchain->getProperties().imageExtent.width / (float)swapchain->getProperties().imageExtent.height, 0.1f, 500.0f);
-	cameraController->getCamera()->setView(glm::vec3(52.0f, 3.0f, 38.0f), glm::vec3(5.0f, 5.0f, -5.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+	cameraController->getCamera()->setView(glm::vec3(6.0f, 2.5f, 12.0f), glm::vec3(1.25f, 1.0f, 8.0f), glm::vec3(0.0f, 1.0f, 0.0f));
 }
 
 void MainApp::createMainRenderPass()
@@ -2280,6 +2318,7 @@ void MainApp::createDescriptorSetLayouts()
 	std::vector<VkDescriptorSetLayoutBinding> gltfNodeLayoutBinding =
 	{
 		{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr },
+		{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr },
 	};
 	gltfNodeDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, gltfNodeLayoutBinding);
 
@@ -2528,7 +2567,7 @@ void MainApp::createPbrRasterizationPipeline()
 	VkVertexInputAttributeDescription joint0AttributeDescription;
 	joint0AttributeDescription.location = 4;
 	joint0AttributeDescription.binding = 0;
-	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
 	joint0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, joint0);
 	// weight0 at location 5
 	VkVertexInputAttributeDescription weight0AttributeDescription;
@@ -2699,7 +2738,7 @@ void MainApp::createMrtGeometryBufferPipeline()
 	VkVertexInputAttributeDescription joint0AttributeDescription;
 	joint0AttributeDescription.location = 4;
 	joint0AttributeDescription.binding = 0;
-	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
 	joint0AttributeDescription.offset = offsetof(vulkr::gltf::Model::Vertex, joint0);
 	// weight0 at location 5
 	VkVertexInputAttributeDescription weight0AttributeDescription;
@@ -2795,7 +2834,7 @@ void MainApp::createMrtGeometryBufferPipeline()
 	};
 
 	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
+	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
 	pushConstantRangeHandles.push_back(pushConstantRange);
 
 	std::unique_ptr<GraphicsPipelineState> mrtGeometryBufferRasterizationPipelineState = std::make_unique<GraphicsPipelineState>(
@@ -3874,7 +3913,7 @@ void MainApp::createDescriptorPool()
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gltfMeshNodeCount + 16u },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000u },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfMeshNodeCount + 1000u },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000u },
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, combinedImageSamplerCount },
 	};
@@ -4236,7 +4275,7 @@ void MainApp::createDescriptorSets()
 			// Per-Node descriptor set
 			for (auto &node : gltfModelToRender.gltfModel.nodes)
 			{
-				setupNodeDescriptorSet(node);
+				setupNodeDescriptorSet(node, gltfModelToRender.gltfModel.morphTargetBuffer.get());
 			}
 		}
 
@@ -4345,7 +4384,7 @@ void MainApp::createDescriptorSets()
 	}
 }
 
-void MainApp::setupNodeDescriptorSet(vulkr::gltf::Node *node)
+void MainApp::setupNodeDescriptorSet(vulkr::gltf::Node *node, Buffer *morphTargetBuffer)
 {
 	if (node->mesh)
 	{
@@ -4356,20 +4395,32 @@ void MainApp::setupNodeDescriptorSet(vulkr::gltf::Node *node)
 		descriptorSetAllocInfo.descriptorSetCount = 1u;
 		VK_CHECK(vkAllocateDescriptorSets(device->getHandle(), &descriptorSetAllocInfo, &node->mesh->uniformBuffer.descriptorSet));
 
-		VkWriteDescriptorSet writeDescriptorSet{};
-		writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-		writeDescriptorSet.descriptorCount = 1;
-		writeDescriptorSet.dstSet = node->mesh->uniformBuffer.descriptorSet;
-		writeDescriptorSet.dstBinding = 0;
-		writeDescriptorSet.pBufferInfo = &node->mesh->uniformBuffer.descriptor;
+		VkDescriptorBufferInfo morphBufferInfo{};
+		morphBufferInfo.buffer = morphTargetBuffer->getHandle();
+		morphBufferInfo.offset = 0;
+		morphBufferInfo.range = VK_WHOLE_SIZE;
 
-		vkUpdateDescriptorSets(device->getHandle(), 1, &writeDescriptorSet, 0, nullptr);
+		std::array<VkWriteDescriptorSet, 2> writeDescriptorSets{};
+		writeDescriptorSets[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writeDescriptorSets[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		writeDescriptorSets[0].descriptorCount = 1;
+		writeDescriptorSets[0].dstSet = node->mesh->uniformBuffer.descriptorSet;
+		writeDescriptorSets[0].dstBinding = 0;
+		writeDescriptorSets[0].pBufferInfo = &node->mesh->uniformBuffer.descriptor;
+
+		writeDescriptorSets[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writeDescriptorSets[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writeDescriptorSets[1].descriptorCount = 1;
+		writeDescriptorSets[1].dstSet = node->mesh->uniformBuffer.descriptorSet;
+		writeDescriptorSets[1].dstBinding = 1;
+		writeDescriptorSets[1].pBufferInfo = &morphBufferInfo;
+
+		vkUpdateDescriptorSets(device->getHandle(), static_cast<uint32_t>(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
 	}
 
 	for (auto &child : node->children)
 	{
-		setupNodeDescriptorSet(child);
+		setupNodeDescriptorSet(child, morphTargetBuffer);
 	}
 }
 
@@ -4563,13 +4614,14 @@ void MainApp::loadModels()
 		//"lost_empire.obj",
 	};
 
-	// TODO: some glTF files (maybe with skinning and rigging?) are deformed, this needs to be investigated
 	const std::vector<std::string> gltfModelFiles{
 		"Bistro.glb",
 		"DamagedHelmet.gltf",
 		"MosquitoInAmber.glb",
 		"WaterBottle.glb",
-		"SciFiHelmet.gltf"
+		"SciFiHelmet.gltf",
+		"CesiumMan.glb",
+		"AnimatedMorphCube.gltf"
 	};
 
 	// Load obj files
@@ -4667,8 +4719,9 @@ void MainApp::createSceneInstances()
 	createGltfInstance("DamagedHelmet.gltf", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -2, 3, 0 }));
 	createGltfInstance("MosquitoInAmber.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -4, 3, 0 }));
 	createGltfInstance("WaterBottle.glb", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(4.0)), glm::vec3{ -2, 2, 0 }));
-	//createGltfInstance("SciFiHelmet.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(4.0)), glm::vec3{ -2, 1, 0 }));
 	createGltfInstance("SciFiHelmet.gltf", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(2.0)), glm::vec3{ -2, 1, 0 }));
+	createGltfInstance("CesiumMan.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ 0, 1, 8 }));
+	createGltfInstance("AnimatedMorphCube.gltf", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ 2.5f, 1.0f, 8.0f }));
 
 	if (gltfInstances.size() > maxGltfInstanceCount)
 	{

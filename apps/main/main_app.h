@@ -266,10 +266,12 @@ struct GltfPushConstants
 	int lightCount{ 0 };
 	int blank{ 0 }; // Alignment; std430 places the following vec2 at offset 24
 	glm::vec2 jitter{ glm::vec2(0.0f) }; // Sub-pixel jitter in normalized device coordinates
+	glm::uvec4 morphInfo{ 0u }; // x = morph target base, y = vertex stride, z = first vertex, w = target count
 } gltfPushConstants;
 
 struct MrtGeometryBufferPushConstants
 {
+	glm::uvec4 morphInfo{ 0u };
 	int materialIndex{ 0 };
 } mrtGeometryBufferPushConstants;
 
@@ -304,6 +306,8 @@ struct GltfModelRenderingData
 	std::unique_ptr<Buffer> materialsBuffer;
 	std::unique_ptr<DescriptorSet> materialsBufferDescriptorSet;
 	uint32_t materialBufferOffset;
+	float animationTime{ 0.0f };
+	uint32_t activeAnimationIndex{ 0 };
 };
 
 struct PipelineData
@@ -567,6 +571,7 @@ private:
 	void computeParticles();
 	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex);
 	void dataUpdatePerFrame();
+	void updateGltfAnimations(float deltaTime);
 	void rasterizeObj();
 	void rasterizeGltf();
 	void initiateDeferredShadingPass();
@@ -612,7 +617,7 @@ private:
 	void prepareParticleData();
 	void createDescriptorPool();
 	void createDescriptorSets();
-	void setupNodeDescriptorSet(vulkr::gltf::Node *node);
+	void setupNodeDescriptorSet(vulkr::gltf::Node *node, Buffer *morphTargetBuffer);
 	void createSceneLights();
 	void loadGltfModel(const std::string &gltfFilePath);
 	void loadObjModel(const std::string &objFilePath);

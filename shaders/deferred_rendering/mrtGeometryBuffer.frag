@@ -17,6 +17,7 @@ layout (location = 4) out vec4 outColor0;
 layout (location = 5) out vec4 outMaterialIndex;
 
 layout (push_constant) uniform PushConstants {
+	uvec4 morphInfo;
 	int materialIndex;
 } pushConstants;
 

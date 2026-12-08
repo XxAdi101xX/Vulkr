@@ -28,6 +28,8 @@
 
 // Changing this value here also requires changing it in the vertex shader
 #define MAX_NUM_JOINTS 128u
+#define MAX_MORPH_TARGETS 16u
+static_assert(MAX_MORPH_TARGETS % 4u == 0u, "Morph weights are stored as vec4s in the node uniform block");
 
 namespace vulkr
 {
@@ -121,15 +123,23 @@ struct Material
 	float emissiveStrength = 1.0f;
 };
 
+struct MorphTargetVertex
+{
+	glm::vec4 position;
+	glm::vec4 normal;
+};
+
 struct Primitive
 {
 	uint32_t firstIndex;
 	uint32_t indexCount;
+	uint32_t firstVertex;
 	uint32_t vertexCount;
 	vulkr::gltf::Material &material;
 	bool hasIndices;
+	glm::uvec4 morphInfo{ 0u }; // x = morph target base, y = vertex stride, z = first vertex, w = target count
 	BoundingBox bb;
-	Primitive(uint32_t firstIndex, uint32_t indexCount, uint32_t vertexCount, Material &material);
+	Primitive(uint32_t firstIndex, uint32_t indexCount, uint32_t firstVertex, uint32_t vertexCount, Material &material);
 	void setBoundingBox(glm::vec3 min, glm::vec3 max);
 };
 
@@ -151,6 +161,9 @@ struct Mesh
 		glm::mat4 jointMatrix[MAX_NUM_JOINTS]{};
 		uint32_t jointcount{ 0u };
 		uint32_t index;
+		uint32_t morphWeightsPadding[2]{}; // std140 aligns the vec4 array to 16 bytes
+		glm::vec4 morphWeights[MAX_MORPH_TARGETS / 4]{};
+		uint32_t morphTargetCount{ 0u };
 	} uniformBlock;
 	Mesh(Device *device, glm::mat4 matrix);
 	~Mesh();
@@ -191,10 +204,11 @@ struct Node
 
 struct AnimationChannel
 {
-	enum PathType { TRANSLATION, ROTATION, SCALE };
+	enum PathType { TRANSLATION, ROTATION, SCALE, WEIGHTS };
 	PathType path;
 	Node *node;
 	uint32_t samplerIndex;
+	uint32_t weightCount{ 0 };
 };
 
 struct AnimationSampler
@@ -208,6 +222,7 @@ struct AnimationSampler
 	void translate(size_t index, float time, vulkr::gltf::Node *node);
 	void scale(size_t index, float time, vulkr::gltf::Node *node);
 	void rotate(size_t index, float time, vulkr::gltf::Node *node);
+	void weights(size_t index, float time, vulkr::gltf::Node *node, uint32_t weightCount);
 };
 
 struct Animation
@@ -236,6 +251,8 @@ struct Model
 
 	std::unique_ptr<vulkr::Buffer> vertexBuffer;
 	std::unique_ptr<vulkr::Buffer> indexBuffer;
+	std::unique_ptr<vulkr::Buffer> morphTargetBuffer;
+	uint32_t morphTargetVertexCount{ 0 };
 
 	glm::mat4 aabb;
 
@@ -262,6 +279,7 @@ struct Model
 		Vertex *vertexBuffer;
 		size_t indexPos = 0;
 		size_t vertexPos = 0;
+		std::vector<MorphTargetVertex> morphTargetData;
 	};
 
 	std::string filePath;

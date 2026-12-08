@@ -72,6 +72,9 @@ layout (push_constant) uniform PushConstants {
 	vec3 cameraPos;
 	int materialIndex;
 	int lightCount;
+	int padding;
+	vec2 jitter;
+	uvec4 morphInfo;
 } pushConstants;
 
 layout(location = 0) out vec4 outColor;
