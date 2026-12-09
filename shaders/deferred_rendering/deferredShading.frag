@@ -442,8 +442,7 @@ void main()
 		color += emissive;
 	}
 	
-	float ambientFactor = 3.0;
-	outColor = vec4(color * ambientFactor, baseColor.a);
+	outColor = vec4(color, baseColor.a);
 
 	// Shader inputs debug visualization
 	if (debugViewInputs > 0.0) {

@@ -17,7 +17,7 @@ layout(push_constant) uniform PostProcessPushConstant
 	vec2 currentJitter;   // This frame's sub-pixel jitter in pixels (x right, y down)
 	vec2 previousJitter;  // Jitter that was used to render the history image, in pixels (x right, y down)
 	float historyWeight;  // Weight of the history sample; 0 disables temporal accumulation
-	float blank;          // Alignment
+	float brightness;     // Global exposure applied to the scene color
 } pushConstant;
 
 layout(location = 0) out vec4 outColor;
@@ -27,7 +27,8 @@ void main()
 	ivec2 pixel = ivec2(gl_FragCoord.xy);
 	ivec2 maxPixel = ivec2(pushConstant.imageExtent) - 1;
 
-	vec3 currentColor = texelFetch(sceneColorImage, clamp(pixel, ivec2(0), maxPixel), 0).rgb;
+	// Apply exposure before the history comparison: the history image stores this same exposed output
+	vec3 currentColor = texelFetch(sceneColorImage, clamp(pixel, ivec2(0), maxPixel), 0).rgb * pushConstant.brightness;
 
 	// Clamp the history against the current frame's 3x3 neighborhood so stale colors from disocclusions and
 	// moving geometry cannot bleed into the resolved image

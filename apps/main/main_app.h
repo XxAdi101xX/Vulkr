@@ -268,7 +268,7 @@ struct PostProcessPushConstants
 	glm::vec2 currentJitter;  // This frame's sub-pixel jitter in pixels (x right, y down)
 	glm::vec2 previousJitter; // Jitter used to render the history image, in pixels (x right, y down)
 	float historyWeight{ 0.0f }; // Weight of the history sample; 0 disables temporal accumulation
-	float blank{ 0.0f }; // Alignment
+	float brightness{ 1.0f }; // Global exposure applied by the post-process resolve
 } postProcessPushConstants;
 
 struct ComputePushConstants

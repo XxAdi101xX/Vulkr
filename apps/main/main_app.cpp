@@ -1074,6 +1074,14 @@ void MainApp::drawImGuiInterface()
 				changed = false;
 			}
 
+			// Shared display exposure for every rendering technique; the post-process resolve applies it
+			changed |= ImGui::SliderFloat("Global brightness", &postProcessPushConstants.brightness, 0.05f, 10.0f, "%.2f");
+			if (changed)
+			{
+				resetFrameSinceViewChange();
+				changed = false;
+			}
+
 			ImGui::Text("Position");
 			ImGui::SameLine();
 			ImGui::InputFloat3("##Position", &position.x);
