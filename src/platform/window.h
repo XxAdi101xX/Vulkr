@@ -56,6 +56,9 @@ public:
 	/* Poll for any input events */
 	void processEvents() const;
 
+	/* Bring the window to the foreground */
+	void focus() const;
+
 	/* Update the title of the window */
 	void updateTitle(std::string title) const;
 private:

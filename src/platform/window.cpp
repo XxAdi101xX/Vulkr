@@ -25,11 +25,51 @@
 #include "input_event.h"
 #include "common/helpers.h"
 
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <windows.h>
+#endif
+
 namespace vulkr
 {
 
 namespace
 {
+
+void focusWindow(GLFWwindow *window)
+{
+#ifdef _WIN32
+	HWND windowHandle = glfwGetWin32Window(window);
+	if (windowHandle == nullptr)
+	{
+		return;
+	}
+
+	ShowWindow(windowHandle, SW_RESTORE);
+
+	// Windows refuses SetForegroundWindow from a process that did not receive the last input event. Attaching to
+	// the foreground thread's input queue lifts that restriction, which is what lets a launch from the terminal,
+	// IDE or another background process take focus instead of opening unpainted.
+	const HWND foregroundWindow = GetForegroundWindow();
+	const DWORD foregroundThread = foregroundWindow != nullptr ? GetWindowThreadProcessId(foregroundWindow, nullptr) : 0;
+	const DWORD currentThread = GetCurrentThreadId();
+	const bool attached = foregroundThread != 0 && foregroundThread != currentThread && AttachThreadInput(foregroundThread, currentThread, TRUE) != 0;
+
+	SetForegroundWindow(windowHandle);
+	BringWindowToTop(windowHandle);
+	SetActiveWindow(windowHandle);
+	SetFocus(windowHandle);
+
+	if (attached)
+	{
+		AttachThreadInput(foregroundThread, currentThread, FALSE);
+	}
+#else
+	glfwShowWindow(window);
+	glfwFocusWindow(window);
+#endif
+}
 
 void errorCallback(int error, const char *description)
 {
@@ -183,6 +223,11 @@ Window::Window(Platform &platform, const std::string &applicationName) : platfor
 	/* Prevent inputs from being lost if actions happen between pollEvent calls */
 	glfwSetInputMode(handle, GLFW_STICKY_KEYS, 1);
 	glfwSetInputMode(handle, GLFW_STICKY_MOUSE_BUTTONS, 1);
+
+	// Bring the window to the foreground on startup. The main loop only renders while the application is focused,
+	// so a launch that leaves the window in the background shows an unpainted white client area until the user
+	// clicks it.
+	focusWindow(handle);
 }
 
 Window::~Window()
@@ -231,6 +276,11 @@ bool Window::shouldClose() const
 void Window::processEvents() const
 {
 	glfwPollEvents();
+}
+
+void Window::focus() const
+{
+	focusWindow(handle);
 }
 
 void Window::updateTitle(std::string title) const

@@ -22,6 +22,8 @@
 
 #include "platform.h"
 
+#include <chrono>
+
 namespace vulkr
 {
 
@@ -57,9 +59,17 @@ void Platform::prepareApplication() const
 
 void Platform::runMainProcessingLoop() const
 {
+	// The process may start behind its console or the application that launched it. Keep claiming focus for a short
+	// while so the renderer starts even when the launch did not transfer activation; stop after the startup window
+	// so a user switching away is not fought by the loop.
+	const auto focusDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 	while (!window->shouldClose())
 	{
 		window->processEvents();
+		if (!application->isFocused() && std::chrono::steady_clock::now() < focusDeadline)
+		{
+			window->focus();
+		}
 		processApplication();
 	}
 }
