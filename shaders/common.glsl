@@ -78,6 +78,7 @@ struct GltfMaterial
 	float alphaMask;	
 	float alphaMaskCutoff;
 	float emissiveStrength;
+	float normalScale;
 };
 
 // Trowbridge-Reitz (GGX) Normal Distribution Function (NDF)

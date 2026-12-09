@@ -1,0 +1,70 @@
+#version 460
+
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_GOOGLE_include_directive : enable
+
+#include "../common.glsl"
+#include "gltf_ray_common.glsl"
+
+hitAttributeEXT vec2 attribs;
+
+// Alpha-tested glTF geometry is built without VK_GEOMETRY_OPAQUE_BIT_KHR, so this shader is
+// only invoked for those triangles. Ignore hits whose base-color alpha is below the cutoff.
+void main()
+{
+	const RtInstance rtInstance = rtInstanceBuffer.rtInstances[gl_InstanceCustomIndexEXT];
+	if (rtInstance.kind != 1)
+	{
+		return;
+	}
+
+	const GltfRtPrimitive primitive = gltfPrimitiveBuffer.primitives[rtInstance.dataIndex + gl_GeometryIndexEXT];
+	const GltfMaterial material = gltfMaterialBuffer.materials[primitive.materialIndex];
+	if (material.alphaMask == 0.0)
+	{
+		return;
+	}
+
+	GltfVertexBuffer vertices = GltfVertexBuffer(primitive.vertices);
+	GltfIndices indices = GltfIndices(primitive.indices);
+
+	const uint triangleBase = uint(gl_PrimitiveID) * 3u;
+	uint index0;
+	uint index1;
+	uint index2;
+	if (primitive.indexed != 0)
+	{
+		index0 = indices.i[uint(primitive.firstIndex) + triangleBase];
+		index1 = indices.i[uint(primitive.firstIndex) + triangleBase + 1u];
+		index2 = indices.i[uint(primitive.firstIndex) + triangleBase + 2u];
+	}
+	else
+	{
+		index0 = uint(primitive.firstVertex) + triangleBase;
+		index1 = uint(primitive.firstVertex) + triangleBase + 1u;
+		index2 = uint(primitive.firstVertex) + triangleBase + 2u;
+	}
+
+	const GltfVertexFetch v0 = fetchGltfVertex(vertices, index0);
+	const GltfVertexFetch v1 = fetchGltfVertex(vertices, index1);
+	const GltfVertexFetch v2 = fetchGltfVertex(vertices, index2);
+
+	const vec3 barycentrics = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
+	const vec2 uv0 = v0.uv0 * barycentrics.x + v1.uv0 * barycentrics.y + v2.uv0 * barycentrics.z;
+	const vec2 uv1 = v0.uv1 * barycentrics.x + v1.uv1 * barycentrics.y + v2.uv1 * barycentrics.z;
+
+	vec4 baseColor = material.baseColorFactor;
+	if (primitive.baseColorTextureSet >= 0)
+	{
+		const vec2 baseColorUV = primitive.baseColorTextureSet == 0 ? uv0 : uv1;
+		baseColor *= textureLod(nonuniformEXT(colorMap[primitive.materialIndex]), baseColorUV, 0.0);
+	}
+
+	if (baseColor.a < material.alphaMaskCutoff)
+	{
+		ignoreIntersectionEXT;
+	}
+}

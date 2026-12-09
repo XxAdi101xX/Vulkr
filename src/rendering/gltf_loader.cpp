@@ -1972,6 +1972,7 @@ void SceneAsset::loadMaterials(const tg3_model &gltfModel)
 		{
 			material.normalTexture = &textures[mat.normal_texture.index];
 			material.texCoordSets.normal = static_cast<uint8_t>(mat.normal_texture.tex_coord);
+			material.normalScale = static_cast<float>(mat.normal_texture.scale);
 		}
 		if (mat.occlusion_texture.index >= 0 && static_cast<uint32_t>(mat.occlusion_texture.index) < textures.size())
 		{
@@ -2296,6 +2297,8 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 
 	assert(vertexBufferSize > 0);
 
+	this->vertexCount = static_cast<uint32_t>(vertexCount);
+
 	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	bufferInfo.size = vertexBufferSize;
 	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -2335,7 +2338,8 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 	{
 		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 		bufferInfo.size = vertexBufferSize;
-		bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		// The ray tracing path builds BLASes from these buffers and fetches vertices in the closest-hit shader
+		bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 		VmaAllocationCreateInfo memoryInfo{};
@@ -2347,7 +2351,7 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 		if (indexBufferSize > 0)
 		{
 			bufferInfo.size = indexBufferSize;
-			bufferInfo.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+			bufferInfo.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 			// all other bufferInfo variables are the same as the ones for the vertex buffer creation
 			indexBuffer = std::make_unique<vulkr::Buffer>(*device, bufferInfo, memoryInfo);
 		}
@@ -2375,6 +2379,14 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 	if (indexBufferSize > 0)
 	{
 		indexStagingBuffer.reset();
+	}
+
+	// Only keep a CPU copy when the ray tracer has to deform the mesh; retaining it for every model
+	// would duplicate the multi-million-vertex static assets.
+	if (!skins.empty() || !loaderInfo.morphTargetData.empty())
+	{
+		cpuVertices.assign(loaderInfo.vertexBuffer, loaderInfo.vertexBuffer + vertexCount);
+		cpuMorphTargets = loaderInfo.morphTargetData;
 	}
 
 	delete[] loaderInfo.vertexBuffer;

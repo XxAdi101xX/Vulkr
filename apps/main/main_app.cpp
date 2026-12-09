@@ -88,9 +88,13 @@ MainApp::~MainApp()
 		it.reset();
 	}
 
+	m_gltfDynamicMeshes.clear();
+	m_gltfDynamicScratchBuffer.reset();
 	m_blas.clear();
 	m_tlas.reset();
 	m_instBuffer.reset();
+	m_rtInstanceBuffer.reset();
+	m_gltfPrimitiveBuffer.reset();
 	m_rtSBTBuffer.reset();
 
 	for (uint32_t i = 0; i < maxFramesInFlight; ++i)
@@ -353,6 +357,7 @@ void MainApp::prepare()
 
 	buildBlas();
 	buildTlas(false);
+	createRaytracingInstanceBuffers();
 	createRaytracingDescriptorPool();
 	createRaytracingDescriptorLayout();
 	createRaytracingDescriptorSets();
@@ -2324,11 +2329,11 @@ void MainApp::createDescriptorSetLayouts()
 	// glTF material sampler descriptor set layout
 	std::vector<VkDescriptorSetLayoutBinding> gltfMaterialSamplersLayoutBinding =
 	{
-		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, nullptr },
+		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, nullptr },
+		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, nullptr },
+		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, nullptr },
+		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, nullptr },
 	};
 	gltfMaterialSamplersDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, gltfMaterialSamplersLayoutBinding);
 
@@ -2336,11 +2341,11 @@ void MainApp::createDescriptorSetLayouts()
 	// all glTF material sampler descriptor set layout
 	std::vector<VkDescriptorSetLayoutBinding> allGltfMaterialSamplersLayoutBinding =
 	{
-		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr},
+		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
 	};
 	allGltfMaterialSamplersDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, allGltfMaterialSamplersLayoutBinding);
 
@@ -2354,7 +2359,7 @@ void MainApp::createDescriptorSetLayouts()
 
 	// glTF material descriptor set layout
 	std::vector<VkDescriptorSetLayoutBinding> gltfMaterialSetLayoutBindings = {
-	{ 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+	{ 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
 	};
 	gltfMaterialDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, gltfMaterialSetLayoutBindings);
 
@@ -3746,6 +3751,7 @@ void MainApp::createMaterialBuffer(GltfModelRenderingData &gltfModelRenderingDat
 		gltfMaterial.alphaMask = static_cast<float>(material.alphaMode == gltf::Material::ALPHAMODE_MASK);
 		gltfMaterial.alphaMaskCutoff = material.alphaCutoff;
 		gltfMaterial.emissiveStrength = material.emissiveStrength;
+		gltfMaterial.normalScale = material.normalScale;
 
 		// TODO: glTF specs states that metallic roughness should be preferred, even if specular glosiness is present
 
@@ -5110,6 +5116,251 @@ BlasInput MainApp::objectToVkGeometryKHR(size_t objModelIndex)
 	return blasInput;
 }
 
+BlasInput MainApp::gltfNodeToVkGeometryKHR(uint32_t gltfModelIndex, vulkr::gltf::Node *node, VkDeviceAddress vertexAddress)
+{
+	GltfModelRenderingData &modelData = gltfModelRenderingDataList[gltfModelIndex];
+
+	VkBufferDeviceAddressInfo bufferDeviceAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	VkDeviceAddress indexAddress{ 0 };
+	if (modelData.gltfModel.indexBuffer)
+	{
+		bufferDeviceAddressInfo.buffer = modelData.gltfModel.indexBuffer->getHandle();
+		indexAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
+	}
+
+	BlasInput blasInput;
+	blasInput.asGeometry.reserve(node->mesh->primitives.size());
+	blasInput.asBuildRangeInfo.reserve(node->mesh->primitives.size());
+
+	for (vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+	{
+		const uint32_t primitiveCount = primitive->hasIndices ? primitive->indexCount / 3u : primitive->vertexCount / 3u;
+		if (primitiveCount == 0u)
+		{
+			continue;
+		}
+
+		VkAccelerationStructureGeometryTrianglesDataKHR triangles{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR };
+		triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT; // SceneAsset::Vertex starts with a vec3 position
+		triangles.vertexData.deviceAddress = vertexAddress;
+		triangles.vertexStride = sizeof(vulkr::gltf::SceneAsset::Vertex);
+		triangles.maxVertex = modelData.gltfModel.vertexCount;
+		if (primitive->hasIndices)
+		{
+			triangles.indexType = VK_INDEX_TYPE_UINT32;
+			triangles.indexData.deviceAddress = indexAddress;
+		}
+		else
+		{
+			triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+		}
+
+		VkAccelerationStructureGeometryKHR asGeometry{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+		asGeometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+		// Alpha-masked primitives must invoke the any-hit shader; everything else stays opaque
+		asGeometry.flags = primitive->material.alphaMode == vulkr::gltf::Material::ALPHAMODE_MASK ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
+		asGeometry.geometry.triangles = triangles;
+
+		VkAccelerationStructureBuildRangeInfoKHR offset{};
+		offset.primitiveCount = primitiveCount;
+		offset.primitiveOffset = primitive->hasIndices ? primitive->firstIndex * static_cast<uint32_t>(sizeof(uint32_t)) : 0u;
+		offset.firstVertex = primitive->hasIndices ? 0u : primitive->firstVertex;
+		offset.transformOffset = 0u;
+
+		GltfRtPrimitive primitiveData{};
+		primitiveData.vertices = vertexAddress;
+		primitiveData.indices = indexAddress;
+		primitiveData.materialIndex = static_cast<int32_t>(modelData.materialBufferOffset + primitive->material.index);
+		primitiveData.firstIndex = static_cast<int32_t>(primitive->firstIndex);
+		primitiveData.firstVertex = static_cast<int32_t>(primitive->firstVertex);
+		primitiveData.indexed = primitive->hasIndices ? 1 : 0;
+		const vulkr::gltf::Texture *baseColorTexture = primitive->material.pbrWorkflows.specularGlossiness
+			? primitive->material.extension.diffuseTexture
+			: primitive->material.baseColorTexture;
+		primitiveData.baseColorTextureSet = baseColorTexture ? static_cast<int32_t>(primitive->material.texCoordSets.baseColor) : -1;
+		primitiveData.doubleSided = primitive->material.doubleSided ? 1 : 0;
+		m_gltfPrimitiveData.emplace_back(primitiveData);
+
+		blasInput.asGeometry.emplace_back(asGeometry);
+		blasInput.asBuildRangeInfo.emplace_back(offset);
+	}
+
+	return blasInput;
+}
+
+bool MainApp::gltfNodeNeedsDeformation(const vulkr::gltf::Node *node) const
+{
+	if (node->skin != nullptr)
+	{
+		return true;
+	}
+
+	if (node->mesh != nullptr)
+	{
+		for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+		{
+			if (primitive->morphInfo.w > 0u)
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+void MainApp::updateGltfRtDeformation()
+{
+	for (GltfDynamicMesh &dynamicMesh : m_gltfDynamicMeshes)
+	{
+		vulkr::gltf::SceneAsset &model = gltfModelRenderingDataList[dynamicMesh.modelIndex].gltfModel;
+		vulkr::gltf::Node *node = dynamicMesh.node;
+		vulkr::gltf::Mesh *mesh = node->mesh;
+
+		std::vector<vulkr::gltf::SceneAsset::Vertex> &deformed = dynamicMesh.deformedVertices;
+		std::copy(model.cpuVertices.begin(), model.cpuVertices.end(), deformed.begin());
+
+		// Morph targets first, matching the raster vertex shader
+		for (const vulkr::gltf::Primitive *primitive : mesh->primitives)
+		{
+			const uint32_t targetCount = primitive->morphInfo.w;
+			if (targetCount == 0u)
+			{
+				continue;
+			}
+
+			const uint32_t targetBase = primitive->morphInfo.x;
+			const uint32_t targetStride = primitive->morphInfo.y;
+			const uint32_t firstVertex = primitive->morphInfo.z;
+
+			for (uint32_t vertexIndex = 0; vertexIndex < primitive->vertexCount; ++vertexIndex)
+			{
+				vulkr::gltf::SceneAsset::Vertex &vertex = deformed[firstVertex + vertexIndex];
+				for (uint32_t target = 0; target < targetCount; ++target)
+				{
+					const float weight = mesh->uniformBlock.morphWeights[target >> 2u][target & 3u];
+					if (weight == 0.0f)
+					{
+						continue;
+					}
+
+					const vulkr::gltf::MorphTargetVertex &targetVertex = model.cpuMorphTargets[targetBase + target * targetStride + vertexIndex];
+					vertex.pos += glm::vec3(targetVertex.position) * weight;
+					vertex.normal += glm::vec3(targetVertex.normal) * weight;
+				}
+			}
+		}
+
+		// Then skinning. The mesh's joint matrices already map into node-local space, so the TLAS
+		// instance transform still applies the node's world transform.
+		const uint32_t jointCount = std::min<uint32_t>(mesh->uniformBlock.jointcount, MAX_NUM_JOINTS);
+		if (node->skin != nullptr && jointCount > 0u)
+		{
+			std::array<glm::mat3, MAX_NUM_JOINTS> jointNormalMatrices;
+			for (uint32_t joint = 0; joint < jointCount; ++joint)
+			{
+				jointNormalMatrices[joint] = glm::transpose(glm::inverse(glm::mat3(mesh->uniformBlock.jointMatrix[joint])));
+			}
+
+			for (const vulkr::gltf::Primitive *primitive : mesh->primitives)
+			{
+				for (uint32_t vertexIndex = 0; vertexIndex < primitive->vertexCount; ++vertexIndex)
+				{
+					vulkr::gltf::SceneAsset::Vertex &vertex = deformed[primitive->firstVertex + vertexIndex];
+					glm::mat4 skinMatrix(0.0f);
+					glm::mat3 skinNormalMatrix(0.0f);
+					for (uint32_t influence = 0; influence < 4u; ++influence)
+					{
+						const uint32_t joint = vertex.joint0[influence];
+						const float weight = vertex.weight0[influence];
+						if (weight == 0.0f || joint >= jointCount)
+						{
+							continue;
+						}
+
+						skinMatrix += mesh->uniformBlock.jointMatrix[joint] * weight;
+						skinNormalMatrix += jointNormalMatrices[joint] * weight;
+					}
+
+					vertex.pos = glm::vec3(skinMatrix * glm::vec4(vertex.pos, 1.0f));
+					vertex.normal = skinNormalMatrix * vertex.normal;
+				}
+			}
+		}
+
+		dynamicMesh.vertexBuffer->update(reinterpret_cast<const uint8_t *>(deformed.data()), deformed.size() * sizeof(vulkr::gltf::SceneAsset::Vertex));
+	}
+}
+
+void MainApp::recordGltfBlasRefits(VkCommandBuffer commandBuffer)
+{
+	if (m_gltfDynamicMeshes.empty() || m_gltfDynamicScratchBuffer == nullptr)
+	{
+		return;
+	}
+
+	// The deformed vertices were written from the host above; make them visible to the build
+	VkMemoryBarrier2 hostToBuildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	hostToBuildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+	hostToBuildBarrier.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+	hostToBuildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	hostToBuildBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+
+	VkDependencyInfo hostDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	hostDependencyInfo.pNext = nullptr;
+	hostDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	hostDependencyInfo.memoryBarrierCount = 1u;
+	hostDependencyInfo.pMemoryBarriers = &hostToBuildBarrier;
+	hostDependencyInfo.bufferMemoryBarrierCount = 0u;
+	hostDependencyInfo.pBufferMemoryBarriers = nullptr;
+	hostDependencyInfo.imageMemoryBarrierCount = 0u;
+	hostDependencyInfo.pImageMemoryBarriers = nullptr;
+
+	vkCmdPipelineBarrier2KHR(commandBuffer, &hostDependencyInfo);
+
+	VkBufferDeviceAddressInfo scratchAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	scratchAddressInfo.buffer = m_gltfDynamicScratchBuffer->getHandle();
+	const VkDeviceAddress scratchAddress = vkGetBufferDeviceAddress(device->getHandle(), &scratchAddressInfo);
+
+	for (size_t dynamicIndex = 0; dynamicIndex < m_gltfDynamicMeshes.size(); ++dynamicIndex)
+	{
+		GltfDynamicMesh &dynamicMesh = m_gltfDynamicMeshes[dynamicIndex];
+		BlasEntry &blas = m_blas[dynamicMesh.blasIndex];
+
+		VkAccelerationStructureBuildGeometryInfoKHR buildInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+		buildInfo.flags = blas.flags;
+		buildInfo.geometryCount = to_u32(blas.input.asGeometry.size());
+		buildInfo.pGeometries = blas.input.asGeometry.data();
+		buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+		buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+		buildInfo.srcAccelerationStructure = blas.accelerationStructure->accelerationStuctureKHR;
+		buildInfo.dstAccelerationStructure = blas.accelerationStructure->accelerationStuctureKHR;
+		buildInfo.scratchData.deviceAddress = scratchAddress;
+
+		vkCmdBuildAccelerationStructuresKHR(commandBuffer, 1u, &buildInfo, dynamicMesh.buildRangeOffsets.data());
+
+		// All refits reuse one scratch buffer; the last one also has to be visible to the TLAS build
+		const bool isLast = dynamicIndex + 1u == m_gltfDynamicMeshes.size();
+		VkMemoryBarrier2 buildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+		buildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+		buildBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+		buildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+		buildBarrier.dstAccessMask = isLast ? VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR : VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+		VkDependencyInfo buildDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		buildDependencyInfo.pNext = nullptr;
+		buildDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+		buildDependencyInfo.memoryBarrierCount = 1u;
+		buildDependencyInfo.pMemoryBarriers = &buildBarrier;
+		buildDependencyInfo.bufferMemoryBarrierCount = 0u;
+		buildDependencyInfo.pBufferMemoryBarriers = nullptr;
+		buildDependencyInfo.imageMemoryBarrierCount = 0u;
+		buildDependencyInfo.pImageMemoryBarriers = nullptr;
+
+		vkCmdPipelineBarrier2KHR(commandBuffer, &buildDependencyInfo);
+	}
+}
+
 std::unique_ptr<AccelerationStructure> MainApp::createAccelerationStructure(VkAccelerationStructureCreateInfoKHR &accelerationStructureInfo)
 {
 	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -5144,8 +5395,121 @@ void MainApp::buildBlas()
 		blasInputs.emplace_back(blasInput); // We could add more geometry in each BLAS, but we add only one for now
 	}
 
+	// One BLAS per glTF node mesh. Its geometries follow the node's primitive order so that the
+	// closest-hit shader can resolve gl_GeometryIndexEXT through m_gltfPrimitiveData.
+	m_gltfBlasEntries.clear();
+	m_gltfPrimitiveData.clear();
+	m_gltfDynamicMeshes.clear();
+	m_gltfDynamicScratchBuffer.reset();
+	for (uint32_t modelIndex = 0; modelIndex < gltfModelRenderingDataList.size(); ++modelIndex)
+	{
+		vulkr::gltf::SceneAsset &model = gltfModelRenderingDataList[modelIndex].gltfModel;
+
+		VkBufferDeviceAddressInfo baseVertexAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+		baseVertexAddressInfo.buffer = model.vertexBuffer->getHandle();
+		const VkDeviceAddress baseVertexAddress = vkGetBufferDeviceAddress(device->getHandle(), &baseVertexAddressInfo);
+
+		std::vector<vulkr::gltf::Node *> pendingNodes(model.nodes.rbegin(), model.nodes.rend());
+		while (!pendingNodes.empty())
+		{
+			vulkr::gltf::Node *node = pendingNodes.back();
+			pendingNodes.pop_back();
+			for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
+			{
+				pendingNodes.push_back(*it);
+			}
+
+			if (node->mesh == nullptr || node->mesh->primitives.empty())
+			{
+				continue;
+			}
+
+			bool hasGeometry = false;
+			for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+			{
+				if ((primitive->hasIndices ? primitive->indexCount : primitive->vertexCount) >= 3u)
+				{
+					hasGeometry = true;
+					break;
+				}
+			}
+			if (!hasGeometry)
+			{
+				continue;
+			}
+
+			const bool needsDeformation = gltfNodeNeedsDeformation(node);
+			VkDeviceAddress nodeVertexAddress = baseVertexAddress;
+			if (needsDeformation)
+			{
+				if (model.cpuVertices.empty())
+				{
+					LOGEANDABORT("glTF model {} needs CPU vertex data for ray traced deformation, but none was retained", gltfModelRenderingDataList[modelIndex].filePath);
+				}
+
+				const VkDeviceSize dynamicVertexBufferSize = model.vertexCount * sizeof(vulkr::gltf::SceneAsset::Vertex);
+
+				VkBufferCreateInfo dynamicBufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+				dynamicBufferInfo.size = dynamicVertexBufferSize;
+				dynamicBufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+				dynamicBufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+				VmaAllocationCreateInfo dynamicMemoryInfo{};
+				dynamicMemoryInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+
+				GltfDynamicMesh dynamicMesh{};
+				dynamicMesh.modelIndex = modelIndex;
+				dynamicMesh.blasIndex = to_u32(blasInputs.size());
+				dynamicMesh.node = node;
+				dynamicMesh.vertexBuffer = std::make_unique<Buffer>(*device, dynamicBufferInfo, dynamicMemoryInfo);
+				dynamicMesh.vertexBuffer->update(reinterpret_cast<const uint8_t *>(model.cpuVertices.data()), static_cast<size_t>(dynamicVertexBufferSize));
+				dynamicMesh.deformedVertices = model.cpuVertices;
+
+				VkBufferDeviceAddressInfo dynamicVertexAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+				dynamicVertexAddressInfo.buffer = dynamicMesh.vertexBuffer->getHandle();
+				dynamicMesh.vertexAddress = vkGetBufferDeviceAddress(device->getHandle(), &dynamicVertexAddressInfo);
+				nodeVertexAddress = dynamicMesh.vertexAddress;
+
+				m_gltfDynamicMeshes.emplace_back(std::move(dynamicMesh));
+			}
+
+			const uint32_t primitiveBase = to_u32(m_gltfPrimitiveData.size());
+			BlasInput blasInput = gltfNodeToVkGeometryKHR(modelIndex, node, nodeVertexAddress);
+			if (blasInput.asGeometry.empty())
+			{
+				if (needsDeformation)
+				{
+					m_gltfDynamicMeshes.pop_back();
+				}
+				continue;
+			}
+
+			GltfBlasEntry entry{};
+			entry.modelIndex = modelIndex;
+			entry.blasIndex = to_u32(blasInputs.size());
+			entry.primitiveBase = primitiveBase;
+			entry.node = node;
+			m_gltfBlasEntries.emplace_back(entry);
+			blasInputs.emplace_back(std::move(blasInput));
+		}
+	}
+
 	m_blas = std::vector<BlasEntry>(blasInputs.begin(), blasInputs.end());
 	uint32_t blasCount = to_u32(m_blas.size());
+
+	// Only deformed BLASes may be refitted every frame
+	std::vector<VkBuildAccelerationStructureFlagsKHR> blasBuildFlags(blasCount, buildAccelerationStructureFlags);
+	for (GltfDynamicMesh &dynamicMesh : m_gltfDynamicMeshes)
+	{
+		blasBuildFlags[dynamicMesh.blasIndex] |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+		BlasEntry &blas = m_blas[dynamicMesh.blasIndex];
+		dynamicMesh.buildRangeOffsets.resize(blas.input.asBuildRangeInfo.size());
+		for (size_t i = 0; i < blas.input.asBuildRangeInfo.size(); ++i)
+		{
+			dynamicMesh.buildRangeOffsets[i] = &blas.input.asBuildRangeInfo[i];
+		}
+	}
 
 	// Preparing the build information array for the acceleration build command.
 	// This is mostly just a fancy pointer to the user-passed arrays of VkAccelerationStructureGeometryKHR.
@@ -5154,7 +5518,7 @@ void MainApp::buildBlas()
 	for (uint32_t idx = 0; idx < blasCount; idx++)
 	{
 		buildInfos[idx].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
-		buildInfos[idx].flags = buildAccelerationStructureFlags;
+		buildInfos[idx].flags = blasBuildFlags[idx];
 		buildInfos[idx].geometryCount = (uint32_t)m_blas[idx].input.asGeometry.size();
 		buildInfos[idx].pGeometries = m_blas[idx].input.asGeometry.data();
 		buildInfos[idx].mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
@@ -5195,11 +5559,37 @@ void MainApp::buildBlas()
 		buildInfos[idx].dstAccelerationStructure = m_blas[idx].accelerationStructure->accelerationStuctureKHR;  // Setting the where the build lands
 
 		// Keeping info
-		m_blas[idx].flags = buildAccelerationStructureFlags;
+		m_blas[idx].flags = blasBuildFlags[idx];
+		m_blas[idx].buildScratchSize = sizeInfo.buildScratchSize;
 		maxScratch = std::max(maxScratch, sizeInfo.buildScratchSize);
 
 		// Stats - Original size
 		originalSizes[idx] = sizeInfo.accelerationStructureSize;
+	}
+
+	// Persistent scratch for the per-frame refits of deformed glTF BLASes
+	if (!m_gltfDynamicMeshes.empty())
+	{
+		VkDeviceSize dynamicScratchSize = 0ull;
+		for (const GltfDynamicMesh &dynamicMesh : m_gltfDynamicMeshes)
+		{
+			dynamicScratchSize = std::max(dynamicScratchSize, m_blas[dynamicMesh.blasIndex].buildScratchSize);
+		}
+
+		if (dynamicScratchSize > 0ull)
+		{
+			VkBufferCreateInfo dynamicScratchInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+			dynamicScratchInfo.size = dynamicScratchSize;
+			dynamicScratchInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+			dynamicScratchInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+			VmaAllocationCreateInfo dynamicScratchMemoryInfo{};
+			dynamicScratchMemoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+
+			m_gltfDynamicScratchBuffer = std::make_unique<Buffer>(*device, dynamicScratchInfo, dynamicScratchMemoryInfo,
+				device->getPhysicalDevice().getAccelerationStructureProperties().minAccelerationStructureScratchOffsetAlignment);
+			setDebugUtilsObjectName(device->getHandle(), m_gltfDynamicScratchBuffer->getHandle(), "glTF Dynamic BLAS Scratch");
+		}
 	}
 
 	// Allocate the scratch buffers holding the temporary data of the
@@ -5253,6 +5643,28 @@ void MainApp::buildBlas()
 		std::vector<const VkAccelerationStructureBuildRangeInfoKHR *> pBuildOffset(blas.input.asBuildRangeInfo.size());
 		for (size_t infoIdx = 0; infoIdx < blas.input.asBuildRangeInfo.size(); infoIdx++)
 			pBuildOffset[infoIdx] = &blas.input.asBuildRangeInfo[infoIdx];
+
+		// Deformed glTF vertices were written from the host before this submission
+		if ((blas.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0)
+		{
+			VkMemoryBarrier2 hostToBuildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+			hostToBuildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+			hostToBuildBarrier.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+			hostToBuildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+			hostToBuildBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+
+			VkDependencyInfo hostDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+			hostDependencyInfo.pNext = nullptr;
+			hostDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+			hostDependencyInfo.memoryBarrierCount = 1u;
+			hostDependencyInfo.pMemoryBarriers = &hostToBuildBarrier;
+			hostDependencyInfo.bufferMemoryBarrierCount = 0u;
+			hostDependencyInfo.pBufferMemoryBarriers = nullptr;
+			hostDependencyInfo.imageMemoryBarrierCount = 0u;
+			hostDependencyInfo.pImageMemoryBarriers = nullptr;
+
+			vkCmdPipelineBarrier2KHR(cmdBuf->getHandle(), &hostDependencyInfo);
+		}
 
 		// Building the AS
 		vkCmdBuildAccelerationStructuresKHR(cmdBuf->getHandle(), 1, &buildInfos[idx], pBuildOffset.data());
@@ -5400,38 +5812,104 @@ void MainApp::buildTlas(bool update)
 
 	if (update)
 	{
-		// Update the acceleration structure instance transformations by obtaining the objInstanceBuffer data since the objInstances data is stale
+		// The previous frame may still be tracing against these buffers and BLASes, so wait for the
+		// device to drain before rewriting them.
+		device->waitIdle();
+		updateGltfRtDeformation();
+
+		// Refresh every instance transform. OBJ instances are read back from the instance SSBO because the
+		// particle compute pass and the Wuson animation update it; glTF node transforms come from the
+		// animation-updated node hierarchy.
 		void *mappedData = objInstanceBuffer->map();
 		ObjInstance *objectSSBO = static_cast<ObjInstance *>(mappedData);
-		for (int i = 0; i < objInstances.size(); ++i)
+		for (size_t i = 0; i < m_tlasInstanceSources.size(); ++i)
 		{
-			m_accelerationStructureInstances[i].transform = toTransformMatrixKHR(objectSSBO[i].transform);
+			const TlasInstanceSource &source = m_tlasInstanceSources[i];
+			const glm::mat4 transform = source.isGltf
+				? gltfInstances[source.instanceIndex].transform * source.node->mesh->uniformBlock.matrix
+				: objectSSBO[source.instanceIndex].transform;
+			m_accelerationStructureInstances[i].transform = toTransformMatrixKHR(transform);
 		}
 		objInstanceBuffer->unmap();
 		objInstanceBuffer->flush();
 	}
 	else
 	{
-		// First time creation
-		m_accelerationStructureInstances.reserve(objInstances.size());
+		// First time creation. The instance custom index selects an RtInstance record; the shader uses it to
+		// distinguish OBJ instances (which resolve through objectBuffer) from glTF node meshes (which resolve
+		// their primitives through m_gltfPrimitiveData).
+		m_accelerationStructureInstances.clear();
+		m_rtInstances.clear();
+		m_tlasInstanceSources.clear();
+
+		const size_t totalInstanceCount = objInstances.size() + gltfInstances.size() * m_gltfBlasEntries.size();
+		m_accelerationStructureInstances.reserve(totalInstanceCount);
+		m_rtInstances.reserve(totalInstanceCount);
+		m_tlasInstanceSources.reserve(totalInstanceCount);
+
+		const auto addInstance = [&](const glm::mat4 &transform, uint32_t blasIndex, RtInstance rtInstance, TlasInstanceSource source)
+		{
+			VkAccelerationStructureInstanceKHR accelerationStructureInstance{};
+			accelerationStructureInstance.transform = toTransformMatrixKHR(transform); // Position of the instance
+			accelerationStructureInstance.instanceCustomIndex = to_u32(m_rtInstances.size()); // gl_InstanceCustomIndexEXT
+			accelerationStructureInstance.mask = 0xFF;
+			accelerationStructureInstance.instanceShaderBindingTableRecordOffset = 0; // We will use the same hit group for all objects
+			accelerationStructureInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+			accelerationStructureInstance.accelerationStructureReference = getBlasDeviceAddress(blasIndex);
+
+			m_rtInstances.emplace_back(rtInstance);
+			m_accelerationStructureInstances.emplace_back(accelerationStructureInstance);
+			m_tlasInstanceSources.emplace_back(source);
+		};
+
 		for (size_t i = 0; i < objInstances.size(); ++i)
 		{
-			VkAccelerationStructureInstanceKHR accelerationStructureInstance;
-			accelerationStructureInstance.transform = toTransformMatrixKHR(objInstances[i].transform);  // Position of the instance
-			accelerationStructureInstance.instanceCustomIndex = objInstances[i].objIndex;               // gl_InstanceCustomIndexEXT
-			accelerationStructureInstance.mask = 0xFF;
-			accelerationStructureInstance.instanceShaderBindingTableRecordOffset = 0;                   // We will use the same hit group for all objects
-			accelerationStructureInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-			accelerationStructureInstance.accelerationStructureReference = getBlasDeviceAddress(objInstances[i].objIndex);
+			RtInstance rtInstance{};
+			rtInstance.kind = 0;
+			rtInstance.dataIndex = to_u32(i);
 
-			m_accelerationStructureInstances.emplace_back(accelerationStructureInstance);
+			TlasInstanceSource source{};
+			source.isGltf = false;
+			source.instanceIndex = to_u32(i);
+			source.node = nullptr;
+
+			addInstance(objInstances[i].transform, to_u32(objInstances[i].objIndex), rtInstance, source);
 		}
+
+		for (size_t instanceIndex = 0; instanceIndex < gltfInstances.size(); ++instanceIndex)
+		{
+			const uint64_t modelIndex = gltfInstances[instanceIndex].modelIndex;
+			for (const GltfBlasEntry &entry : m_gltfBlasEntries)
+			{
+				if (entry.modelIndex != modelIndex)
+				{
+					continue;
+				}
+
+				RtInstance rtInstance{};
+				rtInstance.kind = 1;
+				rtInstance.dataIndex = to_u32(entry.primitiveBase);
+
+				TlasInstanceSource source{};
+				source.isGltf = true;
+				source.instanceIndex = to_u32(instanceIndex);
+				source.node = entry.node;
+
+				addInstance(gltfInstances[instanceIndex].transform * entry.node->mesh->uniformBlock.matrix, entry.blasIndex, rtInstance, source);
+			}
+		}
+
 		m_buildAccelerationStructureFlags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
 	}
 
 	CommandPool asCommandPool(*device, m_graphicsQueue->getFamilyIndex(), VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
 	std::shared_ptr<CommandBuffer> cmdBuf = std::make_shared<CommandBuffer>(asCommandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 	cmdBuf->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+
+	if (update)
+	{
+		recordGltfBlasRefits(cmdBuf->getHandle());
+	}
 
 	m_tlas->flags = m_buildAccelerationStructureFlags;
 
@@ -5565,9 +6043,45 @@ void MainApp::buildTlas(bool update)
 	vkQueueWaitIdle(m_graphicsQueue->getHandle());
 }
 
+void MainApp::createRaytracingInstanceBuffers()
+{
+	const auto createStorageBuffer = [&](const void *data, VkDeviceSize dataSize, const std::string &debugName)
+	{
+		const VkDeviceSize bufferSize = std::max<VkDeviceSize>(dataSize, 1ull);
+
+		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		bufferInfo.size = bufferSize;
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+		VmaAllocationCreateInfo memoryInfo{};
+		memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+
+		std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		void *mappedData = stagingBuffer->map();
+		if (dataSize > 0ull)
+		{
+			memcpy(mappedData, data, static_cast<size_t>(dataSize));
+		}
+		stagingBuffer->unmap();
+		stagingBuffer->flush();
+
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+
+		std::unique_ptr<Buffer> buffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		copyBufferToBuffer(*stagingBuffer, *buffer, bufferSize);
+		setDebugUtilsObjectName(device->getHandle(), buffer->getHandle(), debugName);
+		return buffer;
+	};
+
+	m_rtInstanceBuffer = createStorageBuffer(m_rtInstances.data(), m_rtInstances.size() * sizeof(RtInstance), "RtInstanceBuffer");
+	m_gltfPrimitiveBuffer = createStorageBuffer(m_gltfPrimitiveData.data(), m_gltfPrimitiveData.size() * sizeof(GltfRtPrimitive), "GltfRtPrimitiveBuffer");
+}
+
 VkDeviceAddress MainApp::getBlasDeviceAddress(uint64_t blasId)
 {
-	if (blasId >= objModelRenderingDataList.size()) LOGEANDABORT("Invalid blasId");
+	if (blasId >= m_blas.size()) LOGEANDABORT("Invalid blasId");
 	VkAccelerationStructureDeviceAddressInfoKHR addressInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
 	addressInfo.accelerationStructure = m_blas[blasId].accelerationStructure->accelerationStuctureKHR;
 	return vkGetAccelerationStructureDeviceAddressKHR(device->getHandle(), &addressInfo);
@@ -5581,6 +6095,7 @@ void MainApp::createRaytracingDescriptorPool()
 	{
 		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1u },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u },
 	};
 
 	m_rtDescPool = std::make_unique<DescriptorPool>(*device, poolSizes, 1u, 0);
@@ -5602,9 +6117,25 @@ void MainApp::createRaytracingDescriptorLayout()
 	outputImageLayoutBinding.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
 	outputImageLayoutBinding.pImmutableSamplers = nullptr; // Optional
 
+	VkDescriptorSetLayoutBinding rtInstanceLayoutBinding{};
+	rtInstanceLayoutBinding.binding = 2u;
+	rtInstanceLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	rtInstanceLayoutBinding.descriptorCount = 1u;
+	rtInstanceLayoutBinding.stageFlags = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+	rtInstanceLayoutBinding.pImmutableSamplers = nullptr;
+
+	VkDescriptorSetLayoutBinding gltfPrimitiveLayoutBinding{};
+	gltfPrimitiveLayoutBinding.binding = 3u;
+	gltfPrimitiveLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	gltfPrimitiveLayoutBinding.descriptorCount = 1u;
+	gltfPrimitiveLayoutBinding.stageFlags = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+	gltfPrimitiveLayoutBinding.pImmutableSamplers = nullptr;
+
 	std::vector<VkDescriptorSetLayoutBinding> rtDescriptorSetLayoutBindings;
 	rtDescriptorSetLayoutBindings.push_back(tlasLayoutBinding);
 	rtDescriptorSetLayoutBindings.push_back(outputImageLayoutBinding);
+	rtDescriptorSetLayoutBindings.push_back(rtInstanceLayoutBinding);
+	rtDescriptorSetLayoutBindings.push_back(gltfPrimitiveLayoutBinding);
 
 	m_rtDescSetLayout = std::make_unique<DescriptorSetLayout>(*device, rtDescriptorSetLayoutBindings);
 }
@@ -5644,7 +6175,33 @@ void MainApp::createRaytracingDescriptorSets()
 	writeOutputImage.descriptorCount = 1u;
 	writeOutputImage.pImageInfo = &outputImageInfo;
 
-	std::array<VkWriteDescriptorSet, 2> writeToDescriptorSets{ writeAccelerationStructure, writeOutputImage };
+	VkDescriptorBufferInfo rtInstanceBufferInfo{};
+	rtInstanceBufferInfo.buffer = m_rtInstanceBuffer->getHandle();
+	rtInstanceBufferInfo.offset = 0ull;
+	rtInstanceBufferInfo.range = std::max<VkDeviceSize>(m_rtInstances.size() * sizeof(RtInstance), sizeof(RtInstance));
+
+	VkWriteDescriptorSet writeRtInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeRtInstanceBuffer.dstSet = raytracingDescriptorSet->getHandle();
+	writeRtInstanceBuffer.dstBinding = 2u;
+	writeRtInstanceBuffer.dstArrayElement = 0u;
+	writeRtInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writeRtInstanceBuffer.descriptorCount = 1u;
+	writeRtInstanceBuffer.pBufferInfo = &rtInstanceBufferInfo;
+
+	VkDescriptorBufferInfo gltfPrimitiveBufferInfo{};
+	gltfPrimitiveBufferInfo.buffer = m_gltfPrimitiveBuffer->getHandle();
+	gltfPrimitiveBufferInfo.offset = 0ull;
+	gltfPrimitiveBufferInfo.range = std::max<VkDeviceSize>(m_gltfPrimitiveData.size() * sizeof(GltfRtPrimitive), sizeof(GltfRtPrimitive));
+
+	VkWriteDescriptorSet writeGltfPrimitiveBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeGltfPrimitiveBuffer.dstSet = raytracingDescriptorSet->getHandle();
+	writeGltfPrimitiveBuffer.dstBinding = 3u;
+	writeGltfPrimitiveBuffer.dstArrayElement = 0u;
+	writeGltfPrimitiveBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writeGltfPrimitiveBuffer.descriptorCount = 1u;
+	writeGltfPrimitiveBuffer.pBufferInfo = &gltfPrimitiveBufferInfo;
+
+	std::array<VkWriteDescriptorSet, 4> writeToDescriptorSets{ writeAccelerationStructure, writeOutputImage, writeRtInstanceBuffer, writeGltfPrimitiveBuffer };
 	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeToDescriptorSets.size()), writeToDescriptorSets.data(), 0, nullptr);
 }
 
@@ -5669,23 +6226,27 @@ void MainApp::updateRaytracingDescriptorSet()
 	vkUpdateDescriptorSets(device->getHandle(), 1, &writeOutputImage, 0, nullptr);
 }
 
-// Pipeline for the ray tracer: all shaders, raygen, chit, miss
+// Pipeline for the ray tracer: raygen, miss, shadow miss, closest hit and any hit
 void MainApp::createRaytracingPipeline()
 {
 	std::shared_ptr<ShaderSource> rayGenShader = std::make_shared<ShaderSource>("ray_tracing/raytrace.rgen.spv");
 	std::shared_ptr<ShaderSource> rayMissShader = std::make_shared<ShaderSource>("ray_tracing/raytrace.rmiss.spv");
 	std::shared_ptr<ShaderSource> rayShadowMissShader = std::make_shared<ShaderSource>("ray_tracing/raytraceShadow.rmiss.spv");
 	std::shared_ptr<ShaderSource> rayClosestHitShader = std::make_shared<ShaderSource>("ray_tracing/raytrace.rchit.spv");
+	std::shared_ptr<ShaderSource> rayAnyHitShader = std::make_shared<ShaderSource>("ray_tracing/raytrace.rahit.spv");
 
 	struct SpecializationData
 	{
 		uint32_t maxLightCount;
+		uint32_t totalMaterialCount;
 	} specializationData;
 	const VkSpecializationMapEntry entries[] =
 	{
-		{ 0u, offsetof(SpecializationData, maxLightCount), sizeof(uint32_t) }
+		{ 0u, offsetof(SpecializationData, maxLightCount), sizeof(uint32_t) },
+		{ 1u, offsetof(SpecializationData, totalMaterialCount), sizeof(uint32_t) }
 	};
 	specializationData.maxLightCount = maxLightCount;
+	specializationData.totalMaterialCount = to_u32(allGltfMaterials.size());
 
 	VkSpecializationInfo rayGenSpecializationInfo;
 	rayGenSpecializationInfo.mapEntryCount = 0;
@@ -5698,8 +6259,16 @@ void MainApp::createRaytracingPipeline()
 	rayShadowMissSpecializationInfo.dataSize = 0;
 	VkSpecializationInfo rayClosestHitSpecializationInfo =
 	{
-		1u,
+		2u,
 		entries,
+		to_u32(sizeof(SpecializationData)),
+		&specializationData
+	};
+	// The any-hit shader only declares totalMaterialCount (constant_id = 1)
+	VkSpecializationInfo rayAnyHitSpecializationInfo =
+	{
+		1u,
+		&entries[1],
 		to_u32(sizeof(SpecializationData)),
 		&specializationData
 	};
@@ -5709,6 +6278,7 @@ void MainApp::createRaytracingPipeline()
 	raytracingShaderModules.emplace_back(*device, VK_SHADER_STAGE_MISS_BIT_KHR, rayMissSpecializationInfo, rayMissShader);
 	raytracingShaderModules.emplace_back(*device, VK_SHADER_STAGE_MISS_BIT_KHR, rayShadowMissSpecializationInfo, rayShadowMissShader);
 	raytracingShaderModules.emplace_back(*device, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, rayClosestHitSpecializationInfo, rayClosestHitShader);
+	raytracingShaderModules.emplace_back(*device, VK_SHADER_STAGE_ANY_HIT_BIT_KHR, rayAnyHitSpecializationInfo, rayAnyHitShader);
 
 	// Shader groups
 	enum StageIndices
@@ -5717,6 +6287,7 @@ void MainApp::createRaytracingPipeline()
 		eMiss,
 		eMissShadow,
 		eClosestHit,
+		eAnyHit,
 		eShaderGroupCount
 	};
 
@@ -5742,10 +6313,11 @@ void MainApp::createRaytracingPipeline()
 	group.generalShader = eMissShadow;
 	rtShaderGroups.push_back(group);
 
-	// Closest Hit
+	// Closest hit + any hit (any hit alpha-tests masked glTF geometry)
 	group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 	group.generalShader = VK_SHADER_UNUSED_KHR;
 	group.closestHitShader = eClosestHit;
+	group.anyHitShader = eAnyHit;
 	rtShaderGroups.push_back(group);
 
 	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR, 0, sizeof(LightData) };
@@ -5754,7 +6326,9 @@ void MainApp::createRaytracingPipeline()
 		m_rtDescSetLayout->getHandle(),
 		globalDescriptorSetLayout->getHandle(),
 		objectDescriptorSetLayout->getHandle(),
-		textureDescriptorSetLayout->getHandle()
+		textureDescriptorSetLayout->getHandle(),
+		allGltfMaterialSamplersDescriptorSetLayout->getHandle(),
+		gltfMaterialDescriptorSetLayout->getHandle()
 	};
 
 	std::vector<VkPushConstantRange> pushConstantRangeHandles{ pushConstantRange };
@@ -5771,7 +6345,7 @@ void MainApp::createRaytracingPipeline()
 void MainApp::createRaytracingShaderBindingTable()
 {
 	RayTracingPipelineState *rayTracingPipelineState = dynamic_cast<RayTracingPipelineState *>(pipelines.rayTracing.pipelineState.get());
-	uint32_t groupCount = to_u32(rayTracingPipelineState->getRayTracingShaderGroups().size());  // 4 shaders: raygen, 2 miss, 1 chit
+	uint32_t groupCount = to_u32(rayTracingPipelineState->getRayTracingShaderGroups().size());  // raygen, 2 miss, 1 hit group (closest + any hit)
 	uint32_t groupHandleSize = device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupHandleSize; // Size of a program identifier
 	// Compute the actual size needed per SBT entry (round-up to alignment needed).
 	uint32_t groupSizeAligned = align_up(groupHandleSize, device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
@@ -5814,11 +6388,13 @@ void MainApp::raytrace()
 {
 	debugUtilBeginLabel(frameData.commandBuffers[currentFrame][0]->getHandle(), "Raytrace");
 
-	std::array<VkDescriptorSet, 4> descSets{
+	std::array<VkDescriptorSet, 6> descSets{
 		raytracingDescriptorSet->getHandle(),
 		globalDescriptorSet->getHandle(),
 		objectDescriptorSet->getHandle(),
-		textureDescriptorSet->getHandle()
+		textureDescriptorSet->getHandle(),
+		allGltfMaterialSamplersDescriptorSet->getHandle(),
+		gltfMaterialDescriptorSet->getHandle()
 	};
 	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipelines.rayTracing.pipeline->getHandle());
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipelines.rayTracing.pipelineState->getPipelineLayout().getHandle(), 0,

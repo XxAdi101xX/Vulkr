@@ -190,6 +190,31 @@ struct GltfInstance
 	alignas(8) uint64_t blank; // padding; not required??
 };
 
+// Per-top-level-instance record indexed by gl_InstanceCustomIndexEXT in the ray tracing shaders.
+// The OBJ path resolves the instance through the existing ObjInstance buffer; the glTF path
+// resolves its primitives through GltfRtPrimitive starting at dataIndex.
+struct RtInstance
+{
+	int32_t dataIndex{ 0 };
+	int32_t kind{ 0 }; // 0: obj, 1: glTF
+};
+
+// One entry per glTF primitive geometry inside a node-mesh BLAS, indexed by dataIndex + gl_GeometryIndexEXT.
+struct GltfRtPrimitive
+{
+	alignas(8) VkDeviceAddress vertices{ 0 };
+	alignas(8) VkDeviceAddress indices{ 0 };
+	int32_t materialIndex{ 0 }; // Index into allGltfMaterials / the concatenated material sampler arrays
+	int32_t firstIndex{ 0 };
+	int32_t firstVertex{ 0 };
+	int32_t indexed{ 0 };
+	int32_t baseColorTextureSet{ -1 };
+	int32_t doubleSided{ 0 };
+};
+
+static_assert(sizeof(RtInstance) == 8u, "RtInstance must match the std430 layout in raytrace.rchit");
+static_assert(sizeof(GltfRtPrimitive) == 40u, "GltfRtPrimitive must match the std430 layout in raytrace.rchit");
+
 struct Particle
 {
 	alignas(16) glm::vec4 position; // xyz = position, w = mass
@@ -214,6 +239,7 @@ struct alignas(16) GltfMaterial
 	float alphaMask;
 	float alphaMaskCutoff;
 	float emissiveStrength;
+	float normalScale;
 };
 
 // Push constants; note that any modifications to push constants must be matched in the shaders and offsets must be set appropriately including when multiple push constants are defined for different stages (see layout(offset = 16))
@@ -365,6 +391,9 @@ struct BlasEntry
 
 	// Additional parameters for acceleration structure builds
 	VkBuildAccelerationStructureFlagsKHR flags = 0;
+
+	// Scratch memory required for an update build of this BLAS
+	VkDeviceSize buildScratchSize{ 0 };
 };
 
 struct Tlas
@@ -656,10 +685,48 @@ private:
 	void returnInitCommandPool(uint8_t commandPoolId);
 
 	// Raytracing member variables
-	std::vector<BlasEntry> m_blas; // Vector containing all the BLASes built in buildBlas (and referenced by the TLAS)
+	std::vector<BlasEntry> m_blas; // Vector containing all the BLASes built in buildBlas (and referenced by the TLAS); OBJ BLASes first, then glTF node-mesh BLASes
 	std::unique_ptr<Tlas> m_tlas; // Top-level acceleration structure
 	std::vector<VkAccelerationStructureInstanceKHR> m_accelerationStructureInstances;
 	std::unique_ptr<Buffer> m_instBuffer; // Instance buffer containing the matrices and BLAS ids
+
+	// glTF ray tracing data. The TLAS instance custom index selects a record in m_rtInstances.
+	struct GltfBlasEntry
+	{
+		uint32_t modelIndex;
+		uint32_t blasIndex;
+		uint32_t primitiveBase;
+		vulkr::gltf::Node *node;
+	};
+	std::vector<GltfBlasEntry> m_gltfBlasEntries;
+	std::vector<GltfRtPrimitive> m_gltfPrimitiveData;
+	std::vector<RtInstance> m_rtInstances;
+	std::unique_ptr<Buffer> m_rtInstanceBuffer;
+	std::unique_ptr<Buffer> m_gltfPrimitiveBuffer;
+
+	// Per-node mesh whose vertices are deformed (skinned/morph) every frame. Each entry owns a
+	// host-visible copy of the model's vertex buffer and its BLAS is refitted after each update.
+	struct GltfDynamicMesh
+	{
+		uint32_t modelIndex{ 0 };
+		uint32_t blasIndex{ 0 };
+		vulkr::gltf::Node *node{ nullptr };
+		std::unique_ptr<Buffer> vertexBuffer;
+		VkDeviceAddress vertexAddress{ 0 };
+		std::vector<vulkr::gltf::SceneAsset::Vertex> deformedVertices;
+		std::vector<const VkAccelerationStructureBuildRangeInfoKHR *> buildRangeOffsets;
+	};
+	std::vector<GltfDynamicMesh> m_gltfDynamicMeshes;
+	std::unique_ptr<Buffer> m_gltfDynamicScratchBuffer;
+
+	// Source for refreshing a TLAS instance transform every frame
+	struct TlasInstanceSource
+	{
+		bool isGltf;
+		uint32_t instanceIndex; // OBJ instance index or glTF instance index
+		vulkr::gltf::Node *node; // glTF only
+	};
+	std::vector<TlasInstanceSource> m_tlasInstanceSources;
 
 	std::unique_ptr<DescriptorPool> m_rtDescPool;
 	std::unique_ptr<DescriptorSetLayout> m_rtDescSetLayout;
@@ -672,11 +739,16 @@ private:
 	// Raytracing helpers
 	VkDeviceAddress getBlasDeviceAddress(uint64_t blasId);
 	BlasInput objectToVkGeometryKHR(size_t objModelIndex);
+	BlasInput gltfNodeToVkGeometryKHR(uint32_t gltfModelIndex, vulkr::gltf::Node *node, VkDeviceAddress vertexAddress);
+	bool gltfNodeNeedsDeformation(const vulkr::gltf::Node *node) const;
+	void updateGltfRtDeformation();
+	void recordGltfBlasRefits(VkCommandBuffer commandBuffer);
 	std::unique_ptr<AccelerationStructure> createAccelerationStructure(VkAccelerationStructureCreateInfoKHR &accelerationStructureInfo);
 
 	// Raytracing core subroutines
 	void buildBlas();
 	void buildTlas(bool update);
+	void createRaytracingInstanceBuffers();
 
 	void createRaytracingDescriptorPool();
 	void createRaytracingDescriptorLayout();

@@ -121,6 +121,7 @@ struct Material
 	int index = 0;
 	bool unlit = false;
 	float emissiveStrength = 1.0f;
+	float normalScale = 1.0f;
 };
 
 struct MorphTargetVertex
@@ -258,7 +259,13 @@ struct SceneAsset
 	std::unique_ptr<vulkr::Buffer> vertexBuffer;
 	std::unique_ptr<vulkr::Buffer> indexBuffer;
 	std::unique_ptr<vulkr::Buffer> morphTargetBuffer;
+	uint32_t vertexCount{ 0 };
 	uint32_t morphTargetVertexCount{ 0 };
+
+	// Retained only for models with skinned or morph-target geometry; the ray tracing path deforms
+	// these on the CPU and refits the affected BLASes. Static models (e.g. Bistro) keep no CPU copy.
+	std::vector<Vertex> cpuVertices;
+	std::vector<MorphTargetVertex> cpuMorphTargets;
 
 	glm::mat4 aabb;
 
