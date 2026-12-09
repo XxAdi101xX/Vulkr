@@ -46,6 +46,10 @@ layout (set = 2, binding = 1) readonly buffer MorphTargetBuffer {
 layout (push_constant) uniform PushConstants {
 	uvec4 morphInfo;
 	int materialIndex;
+	int baseColorTextureSet;
+	float alphaMaskCutoff;
+	int alphaMask;
+	float baseColorAlpha;
 } pushConstants;
 
 layout (location = 0) out vec3 outWorldPos;

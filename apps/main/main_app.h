@@ -273,6 +273,10 @@ struct MrtGeometryBufferPushConstants
 {
 	glm::uvec4 morphInfo{ 0u };
 	int materialIndex{ 0 };
+	int baseColorTextureSet{ -1 };
+	float alphaMaskCutoff{ 0.0f };
+	int alphaMask{ 0 };
+	float baseColorAlpha{ 1.0f };
 } mrtGeometryBufferPushConstants;
 
 struct DeferredShadingPushConstants
@@ -546,6 +550,7 @@ private:
 		PipelineData computeParticleIntegrate;
 		PipelineData rayTracing;
 		PipelineData mrtGeometryBuffer;
+		PipelineData mrtGeometryBufferAlphaTest;
 		PipelineData deferredShading;
 	} pipelines;
 
@@ -565,11 +570,18 @@ private:
 	std::vector<Particle> allParticleData;
 
 	// Subroutines
+	enum class AlphaMaskFilter
+	{
+		ALL,
+		OPAQUE_ONLY,
+		MASKED_ONLY
+	};
+
 	void drawImGuiInterface();
 	void animateWusonInstances();
 	void animateWithCompute();
 	void computeParticles();
-	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex);
+	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter);
 	void dataUpdatePerFrame();
 	void updateGltfAnimations(float deltaTime);
 	void rasterizeObj();

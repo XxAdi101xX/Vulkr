@@ -154,6 +154,8 @@ void MainApp::cleanupSwapchain()
 	pipelines.rayTracing.pipelineState.reset();
 	pipelines.mrtGeometryBuffer.pipeline.reset();
 	pipelines.mrtGeometryBuffer.pipelineState.reset();
+	pipelines.mrtGeometryBufferAlphaTest.pipeline.reset();
+	pipelines.mrtGeometryBufferAlphaTest.pipelineState.reset();
 	pipelines.deferredShading.pipeline.reset();
 	pipelines.deferredShading.pipelineState.reset();
 
@@ -1273,7 +1275,7 @@ void MainApp::computeParticles()
 	}
 }
 
-void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex)
+void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter)
 {
 	GltfModelRenderingData &gltfModelRenderingData = gltfModelRenderingDataList[modelIndex];
 	if (node->mesh)
@@ -1281,6 +1283,13 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 		// Render mesh primitives
 		for (vulkr::gltf::Primitive *primitive : node->mesh->primitives)
 		{
+			const bool isAlphaMasked = primitive->material.alphaMode == vulkr::gltf::Material::ALPHAMODE_MASK;
+			if ((alphaMaskFilter == AlphaMaskFilter::OPAQUE_ONLY && isAlphaMasked) ||
+				(alphaMaskFilter == AlphaMaskFilter::MASKED_ONLY && !isAlphaMasked))
+			{
+				continue;
+			}
+
 			std::vector<VkDescriptorSet> descriptorSets;
 			if (activeRenderingTechnique == RenderingTechnique::FORWARD)
 			{
@@ -1306,12 +1315,29 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 				{
 					globalDescriptorSet->getHandle(),
 					objectDescriptorSet->getHandle(),
-					node->mesh->uniformBuffer.descriptorSet,
+					node->mesh->uniformBuffer.descriptorSet
 				};
+
+				// Only the alpha-masked variant's pipeline layout declares the per-material sampler set
+				if (pipelineData == &pipelines.mrtGeometryBufferAlphaTest)
+				{
+					descriptorSets.push_back(primitive->material.descriptorSet);
+				}
+
+				const vulkr::gltf::Texture *baseColorTexture = primitive->material.pbrWorkflows.specularGlossiness
+					? primitive->material.extension.diffuseTexture
+					: primitive->material.baseColorTexture;
 
 				mrtGeometryBufferPushConstants.morphInfo = primitive->morphInfo;
 				mrtGeometryBufferPushConstants.materialIndex = gltfModelRenderingData.materialBufferOffset + primitive->material.index;
-				vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(MrtGeometryBufferPushConstants), &mrtGeometryBufferPushConstants);
+				mrtGeometryBufferPushConstants.baseColorTextureSet = baseColorTexture ? static_cast<int>(primitive->material.texCoordSets.baseColor) : -1;
+				mrtGeometryBufferPushConstants.alphaMaskCutoff = primitive->material.alphaCutoff;
+				mrtGeometryBufferPushConstants.alphaMask = primitive->material.alphaMode == vulkr::gltf::Material::ALPHAMODE_MASK ? 1 : 0;
+				mrtGeometryBufferPushConstants.baseColorAlpha = primitive->material.pbrWorkflows.specularGlossiness
+					? primitive->material.extension.diffuseFactor.a
+					: primitive->material.baseColorFactor.a;
+				// morphInfo is read by the vertex shader for morph targets, the rest by the fragment shader
+				vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(MrtGeometryBufferPushConstants), &mrtGeometryBufferPushConstants);
 			}
 
 			vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipeline->getBindPoint(), pipelineData->pipelineState->getPipelineLayout().getHandle(), 0, static_cast<uint32_t>(descriptorSets.size()), descriptorSets.data(), 0, NULL);
@@ -1329,68 +1355,57 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 
 	for (auto child : node->children)
 	{
-		renderNode(pipelineData, child, instanceIndex, modelIndex);
+		renderNode(pipelineData, child, instanceIndex, modelIndex, alphaMaskFilter);
 	}
 }
 
 void MainApp::rasterizeGltf()
 {
-	PipelineData *pipelineData;
+	const auto drawGltfWithPipeline = [&](PipelineData *pipelineData, AlphaMaskFilter alphaMaskFilter)
+	{
+		vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineData->pipeline->getHandle());
+
+		uint64_t lastModelIndex{ 0ull };
+		for (uint32_t index = 0u; index < gltfInstances.size(); index++)
+		{
+			GltfModelRenderingData &gltfModelRenderingData = gltfModelRenderingDataList[gltfInstances[index].modelIndex];
+			vulkr::gltf::SceneAsset &model = gltfModelRenderingData.gltfModel;
+
+			// Bind the vertex and index buffers if the instance model is different from the previous one (we always bind for the first one)
+			if (index == 0 || gltfInstances[index].modelIndex != lastModelIndex)
+			{
+				VkBuffer vertexBuffers[] = { model.vertexBuffer->getHandle() };
+				VkDeviceSize offsets[] = { 0ull };
+
+				vkCmdBindVertexBuffers(frameData.commandBuffers[currentFrame][0]->getHandle(), 0, 1, vertexBuffers, offsets);
+				if (model.indexBuffer->getHandle() != VK_NULL_HANDLE)
+				{
+					vkCmdBindIndexBuffer(frameData.commandBuffers[currentFrame][0]->getHandle(), model.indexBuffer->getHandle(), 0, VK_INDEX_TYPE_UINT32);
+				}
+
+				lastModelIndex = gltfInstances[index].modelIndex;
+			}
+
+			for (auto node : model.nodes)
+			{
+				renderNode(pipelineData, node, index, gltfInstances[index].modelIndex, alphaMaskFilter);
+			}
+		}
+	};
+
 	if (activeRenderingTechnique == RenderingTechnique::FORWARD)
 	{
-		pipelineData = &pipelines.pbr;
+		drawGltfWithPipeline(&pipelines.pbr, AlphaMaskFilter::ALL);
 	}
 	else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
 	{
-		pipelineData = &pipelines.mrtGeometryBuffer;
+		// Opaque geometry first so the alpha-masked pass keeps early depth testing, then the masked primitives
+		drawGltfWithPipeline(&pipelines.mrtGeometryBuffer, AlphaMaskFilter::OPAQUE_ONLY);
+		drawGltfWithPipeline(&pipelines.mrtGeometryBufferAlphaTest, AlphaMaskFilter::MASKED_ONLY);
 	}
 	else
 	{
 		LOGEANDABORT("rasterizeGltf has been called when the renderingTechnique is neither forward render or deferred rendering. This should not happen...")
-	}
-
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineData->pipeline->getHandle());
-
-	uint64_t lastModelIndex{ 0ull };
-	for (uint32_t index = 0u; index < gltfInstances.size(); index++)
-	{
-		GltfModelRenderingData &gltfModelRenderingData = gltfModelRenderingDataList[gltfInstances[index].modelIndex];
-		vulkr::gltf::SceneAsset &model = gltfModelRenderingData.gltfModel;
-
-		// Bind the vertex and index buffers if the instance model is different from the previous one (we always bind for the first one)
-		if (index == 0 || gltfInstances[index].modelIndex != lastModelIndex)
-		{
-			VkBuffer vertexBuffers[] = { model.vertexBuffer->getHandle() };
-			VkDeviceSize offsets[] = { 0ull };
-
-			vkCmdBindVertexBuffers(frameData.commandBuffers[currentFrame][0]->getHandle(), 0, 1, vertexBuffers, offsets);
-			if (model.indexBuffer->getHandle() != VK_NULL_HANDLE)
-			{
-				vkCmdBindIndexBuffer(frameData.commandBuffers[currentFrame][0]->getHandle(), model.indexBuffer->getHandle(), 0, VK_INDEX_TYPE_UINT32);
-			}
-
-			lastModelIndex = gltfInstances[index].modelIndex;
-		}
-
-		// TODO: render by visibility
-		//// Opaque primitives first
-		//for (auto node : model.nodes) {
-		//    renderNode(node, i, vkglTF::Material::ALPHAMODE_OPAQUE);
-		//}
-		//// Alpha masked primitives
-		//for (auto node : model.nodes) {
-		//    renderNode(node, i, vkglTF::Material::ALPHAMODE_MASK);
-		//}
-		//// Transparent primitives
-		//// TODO: Correct depth sorting
-		//for (auto node : model.nodes) {
-		//    renderNode(node, i, vkglTF::Material::ALPHAMODE_BLEND);
-		//}
-
-		for (auto node : model.nodes)
-		{
-			renderNode(pipelineData, node, index, gltfInstances[index].modelIndex);
-		}
 	}
 }
 
@@ -2777,7 +2792,7 @@ void MainApp::createMrtGeometryBufferPipeline()
 	rasterizationState.depthClampEnable = VK_FALSE;
 	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
 	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_NONE; // No culling required since we are rendering a full-screen quad in the geometry buffer pass
+	rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT; // Match the forward path; single-sided glTF materials must not render their back faces
 	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	rasterizationState.lineWidth = 1.0f;
 	rasterizationState.depthBiasEnable = VK_FALSE;
@@ -2818,41 +2833,53 @@ void MainApp::createMrtGeometryBufferPipeline()
 	vertexShaderSpecializationInfo.mapEntryCount = 0;
 	vertexShaderSpecializationInfo.dataSize = 0;
 
-	std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBuffer.frag.spv");
-	VkSpecializationInfo fragmentShaderSpecializationInfo;
-	fragmentShaderSpecializationInfo.mapEntryCount = 0;
-	fragmentShaderSpecializationInfo.dataSize = 0;
+	// The opaque and alpha-masked variants share vertex input, rasterization, depth/stencil, color blend and push
+	// constants. The masked variant adds the per-material sampler set at set 3 and uses the ALPHA_TEST fragment shader
+	// variant, whose alpha-cutoff discard is why the opaque pipeline stays separate (discard disables early depth
+	// testing for its draw). The masked variant uses the forward path's per-material descriptor sets and never touches
+	// the deferred pass's large non-uniform sampler arrays.
+	const auto createMrtGeometryBufferPipeline = [&](const char *fragmentShaderPath, bool alphaTest) -> PipelineData
+	{
+		std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>(fragmentShaderPath);
+		VkSpecializationInfo fragmentShaderSpecializationInfo{};
 
-	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
+		std::vector<ShaderModule> shaderModules;
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
 
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
-		globalDescriptorSetLayout->getHandle(),
-		objectDescriptorSetLayout->getHandle(),
-		gltfNodeDescriptorSetLayout->getHandle()
+		std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+			globalDescriptorSetLayout->getHandle(),
+			objectDescriptorSetLayout->getHandle(),
+			gltfNodeDescriptorSetLayout->getHandle()
+		};
+		if (alphaTest)
+		{
+			descriptorSetLayoutHandles.push_back(gltfMaterialSamplersDescriptorSetLayout->getHandle());
+		}
+
+		std::vector<VkPushConstantRange> pushConstantRangeHandles;
+		VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
+		pushConstantRangeHandles.push_back(pushConstantRange);
+
+		std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
+			std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+			*mrtGeometryBufferRenderPass.renderPass,
+			vertexInputState,
+			inputAssemblyState,
+			viewportState,
+			rasterizationState,
+			multisampleState,
+			depthStencilState,
+			colorBlendState,
+			dynamicStates
+		);
+		std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(*device, *pipelineState, nullptr);
+
+		return PipelineData{ std::move(pipeline), std::move(pipelineState) };
 	};
 
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
-	pushConstantRangeHandles.push_back(pushConstantRange);
-
-	std::unique_ptr<GraphicsPipelineState> mrtGeometryBufferRasterizationPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
-		*mrtGeometryBufferRenderPass.renderPass,
-		vertexInputState,
-		inputAssemblyState,
-		viewportState,
-		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> mrtGeometryBufferRasterizationPipeline = std::make_unique<GraphicsPipeline>(*device, *mrtGeometryBufferRasterizationPipelineState, nullptr);
-
-	pipelines.mrtGeometryBuffer.pipelineState = std::move(mrtGeometryBufferRasterizationPipelineState);
-	pipelines.mrtGeometryBuffer.pipeline = std::move(mrtGeometryBufferRasterizationPipeline);
+	pipelines.mrtGeometryBuffer = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false);
+	pipelines.mrtGeometryBufferAlphaTest = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true);
 }
 
 
@@ -3946,17 +3973,27 @@ void MainApp::createDescriptorSets()
 	lightBufferInfo.buffer = lightBuffer->getHandle();
 	lightBufferInfo.offset = 0;
 	lightBufferInfo.range = sizeof(LightData) * maxLightCount;
-	std::array<VkDescriptorBufferInfo, 2> globalBufferInfos{ cameraBufferInfo, lightBufferInfo };
 
-	VkWriteDescriptorSet writeGlobalDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGlobalDescriptorSet.dstSet = globalDescriptorSet->getHandle();
-	writeGlobalDescriptorSet.dstBinding = 0;
-	writeGlobalDescriptorSet.dstArrayElement = 0;
-	writeGlobalDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writeGlobalDescriptorSet.descriptorCount = to_u32(globalBufferInfos.size());
-	writeGlobalDescriptorSet.pBufferInfo = globalBufferInfos.data();
-	writeGlobalDescriptorSet.pImageInfo = nullptr;
-	writeGlobalDescriptorSet.pTexelBufferView = nullptr;
+	// A VkWriteDescriptorSet only ever writes array elements of a single binding; bindings 0 and 1 need one write each
+	VkWriteDescriptorSet writeGlobalCameraBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeGlobalCameraBuffer.dstSet = globalDescriptorSet->getHandle();
+	writeGlobalCameraBuffer.dstBinding = 0;
+	writeGlobalCameraBuffer.dstArrayElement = 0;
+	writeGlobalCameraBuffer.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	writeGlobalCameraBuffer.descriptorCount = 1u;
+	writeGlobalCameraBuffer.pBufferInfo = &cameraBufferInfo;
+	writeGlobalCameraBuffer.pImageInfo = nullptr;
+	writeGlobalCameraBuffer.pTexelBufferView = nullptr;
+
+	VkWriteDescriptorSet writeGlobalLightBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeGlobalLightBuffer.dstSet = globalDescriptorSet->getHandle();
+	writeGlobalLightBuffer.dstBinding = 1;
+	writeGlobalLightBuffer.dstArrayElement = 0;
+	writeGlobalLightBuffer.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	writeGlobalLightBuffer.descriptorCount = 1u;
+	writeGlobalLightBuffer.pBufferInfo = &lightBufferInfo;
+	writeGlobalLightBuffer.pImageInfo = nullptr;
+	writeGlobalLightBuffer.pTexelBufferView = nullptr;
 
 	// Object Instance Descriptor Set
 	VkDescriptorSetAllocateInfo objectInstanceDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -3976,17 +4013,25 @@ void MainApp::createDescriptorSets()
 	currentFrameGltfInstanceBufferInfo.offset = 0;
 	currentFrameGltfInstanceBufferInfo.range = sizeof(GltfInstance) * maxGltfInstanceCount;
 
-	std::array<VkDescriptorBufferInfo, 2> objectInstanceStorageBufferInfos{ currentFrameObjInstanceBufferInfo, currentFrameGltfInstanceBufferInfo };
+	VkWriteDescriptorSet writeObjInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeObjInstanceBuffer.dstSet = objectDescriptorSet->getHandle();
+	writeObjInstanceBuffer.dstBinding = 0;
+	writeObjInstanceBuffer.dstArrayElement = 0;
+	writeObjInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writeObjInstanceBuffer.descriptorCount = 1u;
+	writeObjInstanceBuffer.pBufferInfo = &currentFrameObjInstanceBufferInfo;
+	writeObjInstanceBuffer.pImageInfo = nullptr;
+	writeObjInstanceBuffer.pTexelBufferView = nullptr;
 
-	VkWriteDescriptorSet writeObjectDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeObjectDescriptorSet.dstSet = objectDescriptorSet->getHandle();
-	writeObjectDescriptorSet.dstBinding = 0;
-	writeObjectDescriptorSet.dstArrayElement = 0;
-	writeObjectDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeObjectDescriptorSet.descriptorCount = objectInstanceStorageBufferInfos.size();
-	writeObjectDescriptorSet.pBufferInfo = objectInstanceStorageBufferInfos.data();
-	writeObjectDescriptorSet.pImageInfo = nullptr;
-	writeObjectDescriptorSet.pTexelBufferView = nullptr;
+	VkWriteDescriptorSet writeGltfInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeGltfInstanceBuffer.dstSet = objectDescriptorSet->getHandle();
+	writeGltfInstanceBuffer.dstBinding = 1;
+	writeGltfInstanceBuffer.dstArrayElement = 0;
+	writeGltfInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writeGltfInstanceBuffer.descriptorCount = 1u;
+	writeGltfInstanceBuffer.pBufferInfo = &currentFrameGltfInstanceBufferInfo;
+	writeGltfInstanceBuffer.pImageInfo = nullptr;
+	writeGltfInstanceBuffer.pTexelBufferView = nullptr;
 
 	// Post Processing Descriptor Set
 	VkDescriptorSetAllocateInfo postProcessingDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -4011,17 +4056,19 @@ void MainApp::createDescriptorSets()
 	sceneColorImageInfo.sampler = taaSampler->getHandle();
 	sceneColorImageInfo.imageView = outputImageView->getHandle();
 	sceneColorImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 3> postProcessingImageInfos{ historyImageInfo, velocityImageInfo, sceneColorImageInfo };
-
-	VkWriteDescriptorSet writePostProcessingImageDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writePostProcessingImageDescriptorSet.dstSet = postProcessingDescriptorSet->getHandle();
-	writePostProcessingImageDescriptorSet.dstBinding = 0;
-	writePostProcessingImageDescriptorSet.dstArrayElement = 0;
-	writePostProcessingImageDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writePostProcessingImageDescriptorSet.descriptorCount = to_u32(postProcessingImageInfos.size());
-	writePostProcessingImageDescriptorSet.pImageInfo = postProcessingImageInfos.data();
-	writePostProcessingImageDescriptorSet.pBufferInfo = nullptr;
-	writePostProcessingImageDescriptorSet.pTexelBufferView = nullptr;
+	std::array<VkWriteDescriptorSet, 3> writePostProcessingDescriptorSets{};
+	for (size_t i = 0; i < writePostProcessingDescriptorSets.size(); i++)
+	{
+		writePostProcessingDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writePostProcessingDescriptorSets[i].dstSet = postProcessingDescriptorSet->getHandle();
+		writePostProcessingDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
+		writePostProcessingDescriptorSets[i].dstArrayElement = 0;
+		writePostProcessingDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writePostProcessingDescriptorSets[i].descriptorCount = 1u;
+	}
+	writePostProcessingDescriptorSets[0].pImageInfo = &historyImageInfo;
+	writePostProcessingDescriptorSets[1].pImageInfo = &velocityImageInfo;
+	writePostProcessingDescriptorSets[2].pImageInfo = &sceneColorImageInfo;
 
 	// Taa Descriptor Set
 	VkDescriptorSetAllocateInfo taaDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -4151,6 +4198,7 @@ void MainApp::createDescriptorSets()
 	materialIndexImageInfo.sampler = gBufferSampler->getHandle();
 	materialIndexImageInfo.imageView = materialIndexImageView->getHandle();
 	materialIndexImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	// The geometry buffer set has one binding per image, so each one needs its own write
 	std::array<VkDescriptorImageInfo, 6> geometryDataImageInfos
 	{
 		positionImageInfo,
@@ -4161,22 +4209,28 @@ void MainApp::createDescriptorSets()
 		materialIndexImageInfo
 	};
 
-	VkWriteDescriptorSet writeGeometryStorageImageDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGeometryStorageImageDescriptorSet.dstSet = geometryBufferDescriptorSet->getHandle();
-	writeGeometryStorageImageDescriptorSet.dstBinding = 0;
-	writeGeometryStorageImageDescriptorSet.dstArrayElement = 0;
-	writeGeometryStorageImageDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writeGeometryStorageImageDescriptorSet.descriptorCount = to_u32(geometryDataImageInfos.size());
-	writeGeometryStorageImageDescriptorSet.pImageInfo = geometryDataImageInfos.data();
-	writeGeometryStorageImageDescriptorSet.pBufferInfo = nullptr;
-	writeGeometryStorageImageDescriptorSet.pTexelBufferView = nullptr;
-
-	std::array<VkWriteDescriptorSet, 8> writeDescriptorSets
+	std::array<VkWriteDescriptorSet, 6> writeGeometryDescriptorSets{};
+	for (size_t i = 0; i < writeGeometryDescriptorSets.size(); i++)
 	{
-		writeGlobalDescriptorSet,
-		writeObjectDescriptorSet,
+		writeGeometryDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writeGeometryDescriptorSets[i].dstSet = geometryBufferDescriptorSet->getHandle();
+		writeGeometryDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
+		writeGeometryDescriptorSets[i].dstArrayElement = 0;
+		writeGeometryDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writeGeometryDescriptorSets[i].descriptorCount = 1u;
+		writeGeometryDescriptorSets[i].pImageInfo = &geometryDataImageInfos[i];
+	}
 
-		writePostProcessingImageDescriptorSet,
+	std::array<VkWriteDescriptorSet, 17> writeDescriptorSets
+	{
+		writeGlobalCameraBuffer,
+		writeGlobalLightBuffer,
+		writeObjInstanceBuffer,
+		writeGltfInstanceBuffer,
+
+		writePostProcessingDescriptorSets[0],
+		writePostProcessingDescriptorSets[1],
+		writePostProcessingDescriptorSets[2],
 
 		writeTaaUniformBufferDescriptorSet,
 		writeTaaStorageBufferDescriptorSet,
@@ -4184,7 +4238,12 @@ void MainApp::createDescriptorSets()
 		writeParticleComputeStorageBufferDescriptorSet,
 		writeTextureDescriptorSet,
 
-		writeGeometryStorageImageDescriptorSet
+		writeGeometryDescriptorSets[0],
+		writeGeometryDescriptorSets[1],
+		writeGeometryDescriptorSets[2],
+		writeGeometryDescriptorSets[3],
+		writeGeometryDescriptorSets[4],
+		writeGeometryDescriptorSets[5]
 	};
 	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
 
@@ -4524,18 +4583,22 @@ void MainApp::loadGltfModel(const std::string &gltfFilePath)
 	animationTimer = 0.0f;
 	auto tStart = std::chrono::high_resolution_clock::now();
 	gltfModelRenderingData.gltfModel.loadFromFile(gltfFilePath, device.get(), frameData.commandPools[0].get(), m_transferQueue->getHandle());
+
+	for (const vulkr::gltf::Material &material : gltfModelRenderingData.gltfModel.materials)
+	{
+		if (material.doubleSided)
+		{
+			LOGW("glTF material {} in {} is doubleSided; the renderer currently culls back faces for every material", material.index, gltfFilePath);
+		}
+	}
+
 	createMaterialBuffer(gltfModelRenderingData);
 	auto tFileLoad = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tStart).count();
 	LOGD("Finished loading scene from {}; took {} ms", gltfFilePath, tFileLoad);
 
-	if (gltfModelRenderingDataList.empty())
-	{
-		gltfModelRenderingData.materialBufferOffset = 0u;
-	}
-	else
-	{
-		gltfModelRenderingData.materialBufferOffset = gltfModelRenderingDataList[gltfModelRenderingDataList.size() - 1].materialBufferOffset + gltfModelRenderingData.gltfModel.materials.size();
-	}
+	// The deferred path indexes one combined material buffer, so the offset has to be the start of this model's
+	// block in allGltfMaterials. createMaterialBuffer appended this model's materials just above.
+	gltfModelRenderingData.materialBufferOffset = to_u32(allGltfMaterials.size() - gltfModelRenderingData.gltfModel.materials.size());
 
 	gltfModelRenderingDataList.push_back(std::move(gltfModelRenderingData));
 }

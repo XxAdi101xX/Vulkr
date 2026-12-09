@@ -134,24 +134,22 @@ vec4 tonemap(vec4 color)
 	return vec4(pow(outcol, vec3(1.0f / gamma)), color.a);
 }
 
+// Samples a material texture with the UV0 derivatives recorded by the geometry pass. That keeps the mip level
+// identical to the forward path; UV1 has no stored derivatives and falls back to implicit derivatives. This has to
+// be a macro: passing nonuniform sampler array elements as function arguments produces invalid SPIR-V.
+#define SAMPLE_MATERIAL_TEXTURE(tex, textureSet, uv0, uv1) ((textureSet) == 0 ? textureGrad((tex), (uv0), uv0Dx, uv0Dy) : texture((tex), (uv1)))
+
 // Find the normal for this fragment, pulling either from a predefined normal map
 // or from the interpolated mesh normal and tangent attributes.
-vec3 getNormal(GltfMaterial material)
+vec3 getNormal(GltfMaterial material, vec3 sampledPosition, vec3 sampledNormal, vec2 sampledUV0, vec2 sampledUV1, int sampledMaterialIndex, vec2 uv0Dx, vec2 uv0Dy)
 {
-	// Get info from geometry buffer
-	vec3 sampledPosition = texture(nonuniformEXT(samplerPosition), inUV).rgb;
-	vec3 sampledNormal = texture(nonuniformEXT(samplerNormal), inUV).rgb;
-	vec2 sampledUV0 = texture(nonuniformEXT(samplerUV0), inUV).rg;
-	vec2 sampledUV1 = texture(nonuniformEXT(samplerUV1), inUV).rg;
-	int sampledMaterialIndex = int(texture(nonuniformEXT(samplerMaterialIndex), inUV).r);
-
 	// Perturb normal, see http://www.thetenthplanet.de/archives/1180
-	vec3 tangentNormal = texture(nonuniformEXT(normalMap[sampledMaterialIndex]), material.normalTextureSet == 0 ? sampledUV0 : sampledUV1).xyz * 2.0 - 1.0;
+	vec3 tangentNormal = SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(normalMap[sampledMaterialIndex]), material.normalTextureSet, sampledUV0, sampledUV1).xyz * 2.0 - 1.0;
 
 	vec3 q1 = dFdx(sampledPosition);
 	vec3 q2 = dFdy(sampledPosition);
-	vec2 st1 = dFdx(sampledUV0);
-	vec2 st2 = dFdy(sampledUV0);
+	vec2 st1 = uv0Dx;
+	vec2 st2 = uv0Dy;
 
 	vec3 N = normalize(sampledNormal);
 	vec3 T = normalize(q1 * st2.t - q2 * st1.t);
@@ -239,22 +237,31 @@ float convertMetallic(vec3 diffuse, vec3 specular, float maxSpecular) {
 	return clamp((-b + sqrt(D)) / (2.0 * a), 0.0, 1.0);
 }
 
-// TODO: unify cook-torrence BRDF calculations into common.glsl, which is where it's currently located for forward rendering and raytracing!! additionally, there are clear artifacts with deffered pass that require fixing
+// TODO: unify cook-torrence BRDF calculations into common.glsl, which is where it's currently located for forward rendering and ray tracing!! additionally, there are clear artifacts with deffered pass that require fixing
 void main()
 {
 	// Get info from geometry buffer
-	vec3 sampledNormal = texture(nonuniformEXT(samplerNormal), inUV).rgb;
+	vec4 sampledNormal4 = texture(nonuniformEXT(samplerNormal), inUV);
+	vec3 sampledNormal = sampledNormal4.rgb;
 	if (sampledNormal.x == 0.0 && sampledNormal.y == 0.0 && sampledNormal.z == 0.0) {
 		outColor = vec4(0.18, 0.18, 0.133, 1.0); // Set background color
 		return;
 	}
 
-	vec3 sampledPosition = texture(nonuniformEXT(samplerPosition), inUV).rgb;
-	vec2 sampledUV0 = texture(nonuniformEXT(samplerUV0), inUV).rg;
+	vec4 sampledPosition4 = texture(nonuniformEXT(samplerPosition), inUV);
+	vec3 sampledPosition = sampledPosition4.rgb;
+	vec4 sampledUV01 = texture(nonuniformEXT(samplerUV0), inUV);
+	vec2 sampledUV0 = sampledUV01.rg;
 	vec2 sampledUV1 = texture(nonuniformEXT(samplerUV1), inUV).rg;
 	vec4 sampledColor0 = texture(nonuniformEXT(samplerColor0), inUV).rgba;
 	int sampledMaterialIndex = int(texture(nonuniformEXT(samplerMaterialIndex), inUV).r);
-	
+
+	// UV0 derivatives were written by the geometry pass in the unused channels. Reusing them with textureGrad keeps
+	// the material texture mip selection identical to the forward path instead of differentiating G-buffer UVs that
+	// are discontinuous between adjacent leaves/cards.
+	const vec2 uv0Dx = vec2(sampledPosition4.a, sampledNormal4.a);
+	const vec2 uv0Dy = sampledUV01.ba;
+
 
 	//if (sampledMaterialIndex != 0) debugPrintfEXT("SampledMaterialIndex is %f, %f, the int value of .r is %d", texture(samplerMaterialIndex, inUV).r, texture(samplerMaterialIndex, inUV).g, sampledMaterialIndex);
 	//vec2 texCoords = gl_FragCoord.xy / vec2(1280, 720); // Same value as inUV
@@ -278,17 +285,6 @@ void main()
 	vec3 f0 = vec3(0.04);
 	for (int lightIndex = 0; lightIndex < pushConstants.lightCount; ++lightIndex)
 	{
-		if (material.alphaMask == 1.0f) {
-			if (material.baseColorTextureSet > -1) {
-				baseColor = SRGBtoLINEAR(texture(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet == 0 ? sampledUV0 : sampledUV1)) * material.baseColorFactor;
-			} else {
-				baseColor = material.baseColorFactor;
-			}
-			if (baseColor.a < material.alphaMaskCutoff) {
-				discard;
-			}
-		}
-
 		if (material.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS) {
 			// Metallic and Roughness material properties are packed together
 			// In glTF, these factors can be specified by fixed scalar values
@@ -298,7 +294,7 @@ void main()
 			if (material.physicalDescriptorTextureSet > -1) {
 				// Roughness is stored in the 'g' channel, metallic is stored in the 'b' channel.
 				// This layout intentionally reserves the 'r' channel for (optional) occlusion map data
-				vec4 mrSample = texture(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), material.physicalDescriptorTextureSet == 0 ? sampledUV0 : sampledUV1);
+				vec4 mrSample = SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), material.physicalDescriptorTextureSet, sampledUV0, sampledUV1);
 				perceptualRoughness = mrSample.g * perceptualRoughness;
 				metallic = mrSample.b * metallic;
 			} else {
@@ -310,7 +306,7 @@ void main()
 
 			// The albedo may be defined from a base texture or a flat color
 			if (material.baseColorTextureSet > -1) {
-				baseColor = SRGBtoLINEAR(texture(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet == 0 ? sampledUV0 : sampledUV1)) * material.baseColorFactor;
+				baseColor = SRGBtoLINEAR(SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet, sampledUV0, sampledUV1)) * material.baseColorFactor;
 			} else {
 				baseColor = material.baseColorFactor;
 			}
@@ -319,15 +315,15 @@ void main()
 		if (material.workflow == PBR_WORKFLOW_SPECULAR_GLOSINESS) {
 			// Values from specular glossiness workflow are converted to metallic roughness
 			if (material.physicalDescriptorTextureSet > -1) {
-				perceptualRoughness = 1.0 - texture(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), material.physicalDescriptorTextureSet == 0 ? sampledUV0 : sampledUV1).a;
+				perceptualRoughness = 1.0 - SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), material.physicalDescriptorTextureSet, sampledUV0, sampledUV1).a;
 			} else {
 				perceptualRoughness = 0.0;
 			}
 
 			const float epsilon = 1e-6;
 
-			vec4 diffuse = SRGBtoLINEAR(texture(nonuniformEXT(colorMap[sampledMaterialIndex]), sampledUV0));
-			vec3 specular = SRGBtoLINEAR(texture(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), sampledUV0)).rgb;
+			vec4 diffuse = SRGBtoLINEAR(SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(colorMap[sampledMaterialIndex]), 0, sampledUV0, sampledUV1));
+			vec3 specular = SRGBtoLINEAR(SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(physicalDescriptorMap[sampledMaterialIndex]), 0, sampledUV0, sampledUV1)).rgb;
 
 			float maxSpecular = max(max(specular.r, specular.g), specular.b);
 
@@ -358,7 +354,7 @@ void main()
 		vec3 specularEnvironmentR0 = specularColor.rgb;
 		vec3 specularEnvironmentR90 = vec3(1.0, 1.0, 1.0) * reflectance90;
 
-		vec3 n = (material.normalTextureSet > -1) ? getNormal(material) : normalize(sampledNormal);
+		vec3 n = (material.normalTextureSet > -1) ? getNormal(material, sampledPosition, sampledNormal, sampledUV0, sampledUV1, sampledMaterialIndex, uv0Dx, uv0Dy) : normalize(sampledNormal);
 		vec3 v = normalize(pushConstants.cameraPos - sampledPosition);    // Vector from surface point to camera
 		vec3 l;     // Vector from surface point to light
 
@@ -423,13 +419,13 @@ void main()
 		const float u_OcclusionStrength = 1.0f;
 		// Apply optional PBR terms for additional (optional) shading
 		if (material.occlusionTextureSet > -1) {
-			float ao = texture(nonuniformEXT(aoMap[sampledMaterialIndex]), (material.occlusionTextureSet == 0 ? sampledUV0 : sampledUV1)).r;
+			float ao = SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(aoMap[sampledMaterialIndex]), material.occlusionTextureSet, sampledUV0, sampledUV1).r;
 			color = mix(color, color * ao, u_OcclusionStrength);
 		}
 
 		vec3 emissive = material.emissiveFactor.rgb * material.emissiveStrength;
 		if (material.emissiveTextureSet > -1) {
-			emissive *= SRGBtoLINEAR(texture(nonuniformEXT(emissiveMap[sampledMaterialIndex]), material.emissiveTextureSet == 0 ? sampledUV0 : sampledUV1)).rgb;
+			emissive *= SRGBtoLINEAR(SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(emissiveMap[sampledMaterialIndex]), material.emissiveTextureSet, sampledUV0, sampledUV1)).rgb;
 		};
 		color += emissive;
 	}
@@ -442,7 +438,11 @@ void main()
 		int index = int(debugViewInputs);
 		switch (index) {
 			case 1:
-				outColor.rgba = material.baseColorTextureSet > -1 ? texture(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet == 0 ? sampledUV0 : sampledUV1) : vec4(1.0f);
+				outColor.rgba = material.baseColorTextureSet < 0
+					? vec4(1.0f)
+					: material.baseColorTextureSet == 0
+						? textureGrad(nonuniformEXT(colorMap[sampledMaterialIndex]), sampledUV0, uv0Dx, uv0Dy)
+						: texture(nonuniformEXT(colorMap[sampledMaterialIndex]), sampledUV1);
 				break;
 			case 2:
 				outColor.rgb = (material.normalTextureSet > -1) ? texture(nonuniformEXT(normalMap[sampledMaterialIndex]), material.normalTextureSet == 0 ? sampledUV0 : sampledUV1).rgb : normalize(sampledNormal);

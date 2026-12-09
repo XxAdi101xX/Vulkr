@@ -5,6 +5,7 @@
 
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/mrtGeometryBuffer.vert -o spv/deferred_rendering/mrtGeometryBuffer.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/mrtGeometryBuffer.frag -o spv/deferred_rendering/mrtGeometryBuffer.frag.spv -g
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 -DALPHA_TEST=1 deferred_rendering/mrtGeometryBuffer.frag -o spv/deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/deferredShading.vert -o spv/deferred_rendering/deferredShading.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/deferredShading.frag -o spv/deferred_rendering/deferredShading.frag.spv -g
 
