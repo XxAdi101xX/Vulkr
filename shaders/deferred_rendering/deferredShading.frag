@@ -134,22 +134,24 @@ vec4 tonemap(vec4 color)
 	return vec4(pow(outcol, vec3(1.0f / gamma)), color.a);
 }
 
-// Samples a material texture with the UV0 derivatives recorded by the geometry pass. That keeps the mip level
-// identical to the forward path; UV1 has no stored derivatives and falls back to implicit derivatives. This has to
-// be a macro: passing nonuniform sampler array elements as function arguments produces invalid SPIR-V.
-#define SAMPLE_MATERIAL_TEXTURE(tex, textureSet, uv0, uv1) ((textureSet) == 0 ? textureGrad((tex), (uv0), uv0Dx, uv0Dy) : texture((tex), (uv1)))
+// Samples a material texture with the UV0/UV1 derivatives recorded by the geometry pass. That keeps the mip
+// level identical to the forward path. This has to be a macro: passing nonuniform sampler array elements as
+// function arguments produces invalid SPIR-V.
+#define SAMPLE_MATERIAL_TEXTURE(tex, textureSet, uv0, uv1) ((textureSet) == 0 ? textureGrad((tex), (uv0), uv0Dx, uv0Dy) : textureGrad((tex), (uv1), uv1Dx, uv1Dy))
 
 // Find the normal for this fragment, pulling either from a predefined normal map
 // or from the interpolated mesh normal and tangent attributes.
-vec3 getNormal(GltfMaterial material, vec3 sampledPosition, vec3 sampledNormal, vec2 sampledUV0, vec2 sampledUV1, int sampledMaterialIndex, vec2 uv0Dx, vec2 uv0Dy)
+vec3 getNormal(GltfMaterial material, vec3 sampledPosition, vec3 sampledNormal, vec2 sampledUV0, vec2 sampledUV1, int sampledMaterialIndex, vec2 uv0Dx, vec2 uv0Dy, vec2 uv1Dx, vec2 uv1Dy)
 {
 	// Perturb normal, see http://www.thetenthplanet.de/archives/1180
 	vec3 tangentNormal = SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(normalMap[sampledMaterialIndex]), material.normalTextureSet, sampledUV0, sampledUV1).xyz * 2.0 - 1.0;
+	tangentNormal.xy *= material.normalScale;
+	tangentNormal = normalize(tangentNormal);
 
 	vec3 q1 = dFdx(sampledPosition);
 	vec3 q2 = dFdy(sampledPosition);
-	vec2 st1 = uv0Dx;
-	vec2 st2 = uv0Dy;
+	vec2 st1 = material.normalTextureSet == 0 ? uv0Dx : uv1Dx;
+	vec2 st2 = material.normalTextureSet == 0 ? uv0Dy : uv1Dy;
 
 	vec3 N = normalize(sampledNormal);
 	vec3 T = normalize(q1 * st2.t - q2 * st1.t);
@@ -252,17 +254,20 @@ void main()
 	vec3 sampledPosition = sampledPosition4.rgb;
 	vec4 sampledUV01 = texture(nonuniformEXT(samplerUV0), inUV);
 	vec2 sampledUV0 = sampledUV01.rg;
-	vec2 sampledUV1 = texture(nonuniformEXT(samplerUV1), inUV).rg;
+	vec4 sampledUV14 = texture(nonuniformEXT(samplerUV1), inUV);
+	vec2 sampledUV1 = sampledUV14.rg;
 	vec4 sampledColor0 = texture(nonuniformEXT(samplerColor0), inUV).rgba;
 	vec4 sampledMaterialIndex4 = texture(nonuniformEXT(samplerMaterialIndex), inUV);
 	int sampledMaterialIndex = int(sampledMaterialIndex4.r);
 	const bool isFrontFacing = sampledMaterialIndex4.g > 0.5;
 
-	// UV0 derivatives were written by the geometry pass in the unused channels. Reusing them with textureGrad keeps
-	// the material texture mip selection identical to the forward path instead of differentiating G-buffer UVs that
-	// are discontinuous between adjacent leaves/cards.
+	// UV0/UV1 derivatives were written by the geometry pass in the unused channels. Reusing them with textureGrad
+	// keeps the material texture mip selection identical to the forward path instead of differentiating G-buffer
+	// UVs that are discontinuous between adjacent leaves/cards.
 	const vec2 uv0Dx = vec2(sampledPosition4.a, sampledNormal4.a);
 	const vec2 uv0Dy = sampledUV01.ba;
+	const vec2 uv1Dx = sampledUV14.ba;
+	const vec2 uv1Dy = sampledMaterialIndex4.ba;
 
 
 	//if (sampledMaterialIndex != 0) debugPrintfEXT("SampledMaterialIndex is %f, %f, the int value of .r is %d", texture(samplerMaterialIndex, inUV).r, texture(samplerMaterialIndex, inUV).g, sampledMaterialIndex);
@@ -356,7 +361,7 @@ void main()
 		vec3 specularEnvironmentR0 = specularColor.rgb;
 		vec3 specularEnvironmentR90 = vec3(1.0, 1.0, 1.0) * reflectance90;
 
-		vec3 n = (material.normalTextureSet > -1) ? getNormal(material, sampledPosition, sampledNormal, sampledUV0, sampledUV1, sampledMaterialIndex, uv0Dx, uv0Dy) : normalize(sampledNormal);
+		vec3 n = (material.normalTextureSet > -1) ? getNormal(material, sampledPosition, sampledNormal, sampledUV0, sampledUV1, sampledMaterialIndex, uv0Dx, uv0Dy, uv1Dx, uv1Dy) : normalize(sampledNormal);
 		// Double-sided materials are drawn without culling; shade their back faces with the flipped normal
 		if (!isFrontFacing)
 		{

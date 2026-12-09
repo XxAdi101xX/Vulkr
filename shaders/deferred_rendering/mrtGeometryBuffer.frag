@@ -60,14 +60,15 @@ void main()
 
 	// TODO: this data is not packed together efficiently (eg. uv0 and uv1 can be put into a single output of size vec4' the material index can be packed with the position or normal)
 	
-	// The unused .w/.ba channels carry the screen-space derivatives of UV0. The deferred pass uses them with
-	// textureGrad so material textures select the same mip levels as the forward path; differentiating the UVs
-	// after they have been written to the G-buffer is wrong at leaf/card boundaries.
+	// Unused channels carry the per-primitive screen-space derivatives of UV0 and UV1. The deferred pass uses
+	// them with textureGrad so material textures select the same mip levels as the forward path; differentiating
+	// the UVs after they have been written to the G-buffer is wrong at leaf/card boundaries.
 	outPosition = vec4(inWorldPos, dFdx(inUV0).x);
 	outNormal = vec4(inNormal, dFdx(inUV0).y);
 	outUV0 = vec4(inUV0, dFdy(inUV0));
-	outUV1 = vec4(inUV1, 0.0f, 0.0f);
+	outUV1 = vec4(inUV1, dFdx(inUV1));
 	outColor0 = inColor0;
-	// The .g channel records gl_FrontFacing so the lighting pass can flip normals for double-sided materials
-	outMaterialIndex = vec4(float(pushConstants.materialIndex), gl_FrontFacing ? 1.0f : 0.0f, 0.0f, 0.0f);
+	// .g records gl_FrontFacing so the lighting pass can flip normals for double-sided materials;
+	// .ba carry the screen-space derivatives of UV1
+	outMaterialIndex = vec4(float(pushConstants.materialIndex), gl_FrontFacing ? 1.0f : 0.0f, dFdy(inUV1));
 }

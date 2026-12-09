@@ -148,12 +148,15 @@ vec4 tonemap(vec4 color)
 vec3 getNormal(GltfMaterial material)
 {
 	// Perturb normal, see http://www.thetenthplanet.de/archives/1180
-	vec3 tangentNormal = texture(normalMap, material.normalTextureSet == 0 ? inUV0 : inUV1).xyz * 2.0 - 1.0;
+	const vec2 normalUV = material.normalTextureSet == 0 ? inUV0 : inUV1;
+	vec3 tangentNormal = texture(normalMap, normalUV).xyz * 2.0 - 1.0;
+	tangentNormal.xy *= material.normalScale;
+	tangentNormal = normalize(tangentNormal);
 
 	vec3 q1 = dFdx(inWorldPos);
 	vec3 q2 = dFdy(inWorldPos);
-	vec2 st1 = dFdx(inUV0);
-	vec2 st2 = dFdy(inUV0);
+	vec2 st1 = dFdx(normalUV);
+	vec2 st2 = dFdy(normalUV);
 
 	vec3 N = normalize(inNormal);
 	vec3 T = normalize(q1 * st2.t - q2 * st1.t);
