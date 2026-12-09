@@ -68,5 +68,6 @@ void main()
 	outUV0 = vec4(inUV0, dFdy(inUV0));
 	outUV1 = vec4(inUV1, 0.0f, 0.0f);
 	outColor0 = inColor0;
-	outMaterialIndex = vec4(float(pushConstants.materialIndex), 0.0f, 0.0f, 0.0f);
+	// The .g channel records gl_FrontFacing so the lighting pass can flip normals for double-sided materials
+	outMaterialIndex = vec4(float(pushConstants.materialIndex), gl_FrontFacing ? 1.0f : 0.0f, 0.0f, 0.0f);
 }

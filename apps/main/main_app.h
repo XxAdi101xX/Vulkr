@@ -543,6 +543,7 @@ private:
 	struct Pipelines
 	{
 		PipelineData pbr;
+		PipelineData pbrDoubleSided;
 		PipelineData offscreen;
 		PipelineData postProcess;
 		PipelineData computeModelAnimation;
@@ -550,7 +551,9 @@ private:
 		PipelineData computeParticleIntegrate;
 		PipelineData rayTracing;
 		PipelineData mrtGeometryBuffer;
+		PipelineData mrtGeometryBufferDoubleSided;
 		PipelineData mrtGeometryBufferAlphaTest;
+		PipelineData mrtGeometryBufferAlphaTestDoubleSided;
 		PipelineData deferredShading;
 	} pipelines;
 
@@ -581,7 +584,7 @@ private:
 	void animateWusonInstances();
 	void animateWithCompute();
 	void computeParticles();
-	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter);
+	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter, bool doubleSided);
 	void dataUpdatePerFrame();
 	void updateGltfAnimations(float deltaTime);
 	void rasterizeObj();

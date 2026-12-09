@@ -254,7 +254,9 @@ void main()
 	vec2 sampledUV0 = sampledUV01.rg;
 	vec2 sampledUV1 = texture(nonuniformEXT(samplerUV1), inUV).rg;
 	vec4 sampledColor0 = texture(nonuniformEXT(samplerColor0), inUV).rgba;
-	int sampledMaterialIndex = int(texture(nonuniformEXT(samplerMaterialIndex), inUV).r);
+	vec4 sampledMaterialIndex4 = texture(nonuniformEXT(samplerMaterialIndex), inUV);
+	int sampledMaterialIndex = int(sampledMaterialIndex4.r);
+	const bool isFrontFacing = sampledMaterialIndex4.g > 0.5;
 
 	// UV0 derivatives were written by the geometry pass in the unused channels. Reusing them with textureGrad keeps
 	// the material texture mip selection identical to the forward path instead of differentiating G-buffer UVs that
@@ -355,6 +357,11 @@ void main()
 		vec3 specularEnvironmentR90 = vec3(1.0, 1.0, 1.0) * reflectance90;
 
 		vec3 n = (material.normalTextureSet > -1) ? getNormal(material, sampledPosition, sampledNormal, sampledUV0, sampledUV1, sampledMaterialIndex, uv0Dx, uv0Dy) : normalize(sampledNormal);
+		// Double-sided materials are drawn without culling; shade their back faces with the flipped normal
+		if (!isFrontFacing)
+		{
+			n = -n;
+		}
 		vec3 v = normalize(pushConstants.cameraPos - sampledPosition);    // Vector from surface point to camera
 		vec3 l;     // Vector from surface point to light
 

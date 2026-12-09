@@ -342,6 +342,11 @@ void main()
 		vec3 specularEnvironmentR90 = vec3(1.0, 1.0, 1.0) * reflectance90;
 
 		vec3 n = (material.normalTextureSet > -1) ? getNormal(material) : normalize(inNormal);
+		// Double-sided materials are drawn without culling; shade their back faces with the flipped normal
+		if (!gl_FrontFacing)
+		{
+			n = -n;
+		}
 		vec3 v = normalize(pushConstants.cameraPos - inWorldPos);    // Vector from surface point to camera
 		vec3 l;     // Vector from surface point to light
 

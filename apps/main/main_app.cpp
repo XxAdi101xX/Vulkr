@@ -140,6 +140,8 @@ void MainApp::cleanupSwapchain()
 	// Pipelines
 	pipelines.pbr.pipeline.reset();
 	pipelines.pbr.pipelineState.reset();
+	pipelines.pbrDoubleSided.pipeline.reset();
+	pipelines.pbrDoubleSided.pipelineState.reset();
 	pipelines.offscreen.pipeline.reset();
 	pipelines.offscreen.pipelineState.reset();
 	pipelines.postProcess.pipeline.reset();
@@ -154,8 +156,12 @@ void MainApp::cleanupSwapchain()
 	pipelines.rayTracing.pipelineState.reset();
 	pipelines.mrtGeometryBuffer.pipeline.reset();
 	pipelines.mrtGeometryBuffer.pipelineState.reset();
+	pipelines.mrtGeometryBufferDoubleSided.pipeline.reset();
+	pipelines.mrtGeometryBufferDoubleSided.pipelineState.reset();
 	pipelines.mrtGeometryBufferAlphaTest.pipeline.reset();
 	pipelines.mrtGeometryBufferAlphaTest.pipelineState.reset();
+	pipelines.mrtGeometryBufferAlphaTestDoubleSided.pipeline.reset();
+	pipelines.mrtGeometryBufferAlphaTestDoubleSided.pipelineState.reset();
 	pipelines.deferredShading.pipeline.reset();
 	pipelines.deferredShading.pipelineState.reset();
 
@@ -1275,7 +1281,7 @@ void MainApp::computeParticles()
 	}
 }
 
-void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter)
+void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter, bool doubleSided)
 {
 	GltfModelRenderingData &gltfModelRenderingData = gltfModelRenderingDataList[modelIndex];
 	if (node->mesh)
@@ -1286,6 +1292,12 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 			const bool isAlphaMasked = primitive->material.alphaMode == vulkr::gltf::Material::ALPHAMODE_MASK;
 			if ((alphaMaskFilter == AlphaMaskFilter::OPAQUE_ONLY && isAlphaMasked) ||
 				(alphaMaskFilter == AlphaMaskFilter::MASKED_ONLY && !isAlphaMasked))
+			{
+				continue;
+			}
+
+			// Double-sided materials use the no-cull pipeline; everything else stays back-face culled
+			if (primitive->material.doubleSided != doubleSided)
 			{
 				continue;
 			}
@@ -1318,8 +1330,8 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 					node->mesh->uniformBuffer.descriptorSet
 				};
 
-				// Only the alpha-masked variant's pipeline layout declares the per-material sampler set
-				if (pipelineData == &pipelines.mrtGeometryBufferAlphaTest)
+				// Only the alpha-masked pass's pipeline layout declares the per-material sampler set
+				if (alphaMaskFilter == AlphaMaskFilter::MASKED_ONLY)
 				{
 					descriptorSets.push_back(primitive->material.descriptorSet);
 				}
@@ -1355,13 +1367,13 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 
 	for (auto child : node->children)
 	{
-		renderNode(pipelineData, child, instanceIndex, modelIndex, alphaMaskFilter);
+		renderNode(pipelineData, child, instanceIndex, modelIndex, alphaMaskFilter, doubleSided);
 	}
 }
 
 void MainApp::rasterizeGltf()
 {
-	const auto drawGltfWithPipeline = [&](PipelineData *pipelineData, AlphaMaskFilter alphaMaskFilter)
+	const auto drawGltfWithPipeline = [&](PipelineData *pipelineData, AlphaMaskFilter alphaMaskFilter, bool doubleSided)
 	{
 		vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineData->pipeline->getHandle());
 
@@ -1388,20 +1400,23 @@ void MainApp::rasterizeGltf()
 
 			for (auto node : model.nodes)
 			{
-				renderNode(pipelineData, node, index, gltfInstances[index].modelIndex, alphaMaskFilter);
+				renderNode(pipelineData, node, index, gltfInstances[index].modelIndex, alphaMaskFilter, doubleSided);
 			}
 		}
 	};
 
 	if (activeRenderingTechnique == RenderingTechnique::FORWARD)
 	{
-		drawGltfWithPipeline(&pipelines.pbr, AlphaMaskFilter::ALL);
+		drawGltfWithPipeline(&pipelines.pbr, AlphaMaskFilter::ALL, false);
+		drawGltfWithPipeline(&pipelines.pbrDoubleSided, AlphaMaskFilter::ALL, true);
 	}
 	else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
 	{
 		// Opaque geometry first so the alpha-masked pass keeps early depth testing, then the masked primitives
-		drawGltfWithPipeline(&pipelines.mrtGeometryBuffer, AlphaMaskFilter::OPAQUE_ONLY);
-		drawGltfWithPipeline(&pipelines.mrtGeometryBufferAlphaTest, AlphaMaskFilter::MASKED_ONLY);
+		drawGltfWithPipeline(&pipelines.mrtGeometryBuffer, AlphaMaskFilter::OPAQUE_ONLY, false);
+		drawGltfWithPipeline(&pipelines.mrtGeometryBufferDoubleSided, AlphaMaskFilter::OPAQUE_ONLY, true);
+		drawGltfWithPipeline(&pipelines.mrtGeometryBufferAlphaTest, AlphaMaskFilter::MASKED_ONLY, false);
+		drawGltfWithPipeline(&pipelines.mrtGeometryBufferAlphaTestDoubleSided, AlphaMaskFilter::MASKED_ONLY, true);
 	}
 	else
 	{
@@ -2678,39 +2693,48 @@ void MainApp::createPbrRasterizationPipeline()
 		&specializationData
 	};
 
-	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
+	// glTF materials marked doubleSided must keep their back faces, while single-sided materials are culled as before.
+	const auto createPbrPipeline = [&](VkCullModeFlags cullMode) -> PipelineData
+	{
+		std::vector<ShaderModule> shaderModules;
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
 
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
-		globalDescriptorSetLayout->getHandle(),
-		objectDescriptorSetLayout->getHandle(),
-		gltfMaterialSamplersDescriptorSetLayout->getHandle(),
-		gltfNodeDescriptorSetLayout->getHandle(),
-		gltfMaterialDescriptorSetLayout->getHandle()
+		std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+			globalDescriptorSetLayout->getHandle(),
+			objectDescriptorSetLayout->getHandle(),
+			gltfMaterialSamplersDescriptorSetLayout->getHandle(),
+			gltfNodeDescriptorSetLayout->getHandle(),
+			gltfMaterialDescriptorSetLayout->getHandle()
+		};
+
+		std::vector<VkPushConstantRange> pushConstantRangeHandles;
+		// The vertex shader reads the jitter from the same block as the fragment shader's material data
+		VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GltfPushConstants) };
+		pushConstantRangeHandles.push_back(pushConstantRange);
+
+		RasterizationState variantRasterizationState = rasterizationState;
+		variantRasterizationState.cullMode = cullMode;
+
+		std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
+			std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+			*mainRenderPass.renderPass,
+			vertexInputState,
+			inputAssemblyState,
+			viewportState,
+			variantRasterizationState,
+			multisampleState,
+			depthStencilState,
+			colorBlendState,
+			dynamicStates
+		);
+		std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(*device, *pipelineState, nullptr);
+
+		return PipelineData{ std::move(pipeline), std::move(pipelineState) };
 	};
 
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	// The vertex shader reads the jitter from the same block as the fragment shader's material data
-	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GltfPushConstants) };
-	pushConstantRangeHandles.push_back(pushConstantRange);
-
-	std::unique_ptr<GraphicsPipelineState> pbrRasterizationPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
-		*mainRenderPass.renderPass,
-		vertexInputState,
-		inputAssemblyState,
-		viewportState,
-		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> pbrRasterizationPipeline = std::make_unique<GraphicsPipeline>(*device, *pbrRasterizationPipelineState, nullptr);
-
-	pipelines.pbr.pipelineState = std::move(pbrRasterizationPipelineState);
-	pipelines.pbr.pipeline = std::move(pbrRasterizationPipeline);
+	pipelines.pbr = createPbrPipeline(VK_CULL_MODE_BACK_BIT);
+	pipelines.pbrDoubleSided = createPbrPipeline(VK_CULL_MODE_NONE);
 }
 
 void MainApp::createMrtGeometryBufferPipeline()
@@ -2833,12 +2857,12 @@ void MainApp::createMrtGeometryBufferPipeline()
 	vertexShaderSpecializationInfo.mapEntryCount = 0;
 	vertexShaderSpecializationInfo.dataSize = 0;
 
-	// The opaque and alpha-masked variants share vertex input, rasterization, depth/stencil, color blend and push
-	// constants. The masked variant adds the per-material sampler set at set 3 and uses the ALPHA_TEST fragment shader
-	// variant, whose alpha-cutoff discard is why the opaque pipeline stays separate (discard disables early depth
-	// testing for its draw). The masked variant uses the forward path's per-material descriptor sets and never touches
-	// the deferred pass's large non-uniform sampler arrays.
-	const auto createMrtGeometryBufferPipeline = [&](const char *fragmentShaderPath, bool alphaTest) -> PipelineData
+	// The variants share vertex input, depth/stencil, color blend and push constants. Two things vary:
+	// - alphaTest adds the per-material sampler set at set 3 and the ALPHA_TEST fragment shader whose alpha-cutoff
+	//   discard is why the opaque pipeline stays separate (discard disables early depth testing for its draw);
+	// - cullMode retains back faces for glTF materials marked doubleSided. The masked variant uses the forward
+	//   path's per-material descriptor sets and never touches the deferred pass's large non-uniform sampler arrays.
+	const auto createMrtGeometryBufferPipeline = [&](const char *fragmentShaderPath, bool alphaTest, VkCullModeFlags cullMode) -> PipelineData
 	{
 		std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>(fragmentShaderPath);
 		VkSpecializationInfo fragmentShaderSpecializationInfo{};
@@ -2861,13 +2885,16 @@ void MainApp::createMrtGeometryBufferPipeline()
 		VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
 		pushConstantRangeHandles.push_back(pushConstantRange);
 
+		RasterizationState variantRasterizationState = rasterizationState;
+		variantRasterizationState.cullMode = cullMode;
+
 		std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
 			std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
 			*mrtGeometryBufferRenderPass.renderPass,
 			vertexInputState,
 			inputAssemblyState,
 			viewportState,
-			rasterizationState,
+			variantRasterizationState,
 			multisampleState,
 			depthStencilState,
 			colorBlendState,
@@ -2878,8 +2905,10 @@ void MainApp::createMrtGeometryBufferPipeline()
 		return PipelineData{ std::move(pipeline), std::move(pipelineState) };
 	};
 
-	pipelines.mrtGeometryBuffer = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false);
-	pipelines.mrtGeometryBufferAlphaTest = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true);
+	pipelines.mrtGeometryBuffer = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false, VK_CULL_MODE_BACK_BIT);
+	pipelines.mrtGeometryBufferDoubleSided = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false, VK_CULL_MODE_NONE);
+	pipelines.mrtGeometryBufferAlphaTest = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true, VK_CULL_MODE_BACK_BIT);
+	pipelines.mrtGeometryBufferAlphaTestDoubleSided = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true, VK_CULL_MODE_NONE);
 }
 
 
@@ -4583,15 +4612,6 @@ void MainApp::loadGltfModel(const std::string &gltfFilePath)
 	animationTimer = 0.0f;
 	auto tStart = std::chrono::high_resolution_clock::now();
 	gltfModelRenderingData.gltfModel.loadFromFile(gltfFilePath, device.get(), frameData.commandPools[0].get(), m_transferQueue->getHandle());
-
-	for (const vulkr::gltf::Material &material : gltfModelRenderingData.gltfModel.materials)
-	{
-		if (material.doubleSided)
-		{
-			LOGW("glTF material {} in {} is doubleSided; the renderer currently culls back faces for every material", material.index, gltfFilePath);
-		}
-	}
-
 	createMaterialBuffer(gltfModelRenderingData);
 	auto tFileLoad = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tStart).count();
 	LOGD("Finished loading scene from {}; took {} ms", gltfFilePath, tFileLoad);
