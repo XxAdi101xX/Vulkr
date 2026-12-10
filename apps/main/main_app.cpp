@@ -4914,14 +4914,16 @@ void MainApp::createImageResourcesForFrames()
 	subresourceRange.baseArrayLayer = 0u;
 	subresourceRange.layerCount = 1u;
 
-	// Main output image. It is sampled by the TAA resolve, so it needs the sampled usage in addition to being
-	// a color attachment (rasterization and deferred shading) and a storage image (raytracing).
-	VkFormat outputImageFormat = swapchain->getProperties().surfaceFormat.format;
+	// Main scene color is an HDR rendering target: scene-referred linear float color, so lighting values
+	// above 1 survive until the post-process resolve applies exposure and tone mapping. This is not HDR
+	// display output; the swapchain remains SDR UNORM. The target is sampled by the resolve, written by
+	// rasterization/deferred shading, and used as the storage image by the ray tracer.
+	const VkFormat outputImageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 	std::unique_ptr<Image> outputImage = std::make_unique<Image>(*device, outputImageFormat, extent, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
 	outputImageView = std::make_unique<ImageView>(std::move(outputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, outputImageFormat);
 
-	// Output of the post processing pass; this is the image that is copied to the swapchain and, before the UI is
-	// composited, to the history image
+	// LDR, display-referred output of the post processing pass. This is copied to the swapchain and, before the
+	// UI is composited, to the history image.
 	VkFormat postProcessImageFormat = swapchain->getProperties().surfaceFormat.format;
 	std::unique_ptr<Image> postProcessImage = std::make_unique<Image>(*device, postProcessImageFormat, extent, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
 	postProcessImageView = std::make_unique<ImageView>(std::move(postProcessImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, postProcessImageFormat);
