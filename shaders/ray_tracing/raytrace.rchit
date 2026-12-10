@@ -6,7 +6,11 @@
 #extension GL_EXT_scalar_block_layout : enable
 #extension GL_GOOGLE_include_directive : enable
 
-#include "../common.glsl"
+#include "../gpu_types.glsl"
+#include "../pbr.glsl"
+#include "../color.glsl"
+#include "../lighting.glsl"
+#include "../normal_mapping.glsl"
 #include "raycommon.glsl"
 #include "gltf_ray_common.glsl"
 
@@ -36,38 +40,6 @@ layout(push_constant) uniform RaytracingPushConstant
 	int lightCount;
 	int frameSinceViewChange;
 } pushConstant;
-
-vec4 SRGBtoLINEAR(vec4 srgbIn)
-{
-	const vec3 bLess = step(vec3(0.04045), srgbIn.xyz);
-	const vec3 linOut = mix(srgbIn.xyz / vec3(12.92), pow((srgbIn.xyz + vec3(0.055)) / vec3(1.055), vec3(2.4)), bLess);
-	return vec4(linOut, srgbIn.w);
-}
-
-vec3 computeLightDirection(int lightIndex, vec3 worldPos, out float lightDistance, out float lightIntensity)
-{
-	const LightData light = lightBuffer.lights[lightIndex];
-	lightDistance = 100000.0;
-	lightIntensity = light.intensity;
-
-	if (light.type == 0) // Point light
-	{
-		const vec3 lightDir = light.position - worldPos;
-		lightDistance = length(lightDir);
-		lightIntensity = light.intensity / (lightDistance * lightDistance);
-		return normalize(lightDir);
-	}
-	else // Directional light
-	{
-		const vec3 lightDir = vec3(
-			sin(radians(light.rotation.x)) * cos(radians(light.rotation.y)),
-			sin(radians(light.rotation.y)),
-			cos(radians(light.rotation.x)) * cos(radians(light.rotation.y))
-		);
-		lightIntensity *= 0.01;
-		return normalize(lightDir);
-	}
-}
 
 // Traces an occlusion ray and returns true when the light is blocked
 bool traceShadowRay(vec3 origin, vec3 direction, float tMax)
@@ -123,7 +95,7 @@ vec3 shadeObjObject(RtInstance rtInstance)
 	{
 		float lightDistance;
 		float lightIntensity;
-		const vec3 L = computeLightDirection(lightIndex, worldPos, lightDistance, lightIntensity);
+		const vec3 L = computeLightDirection(lightBuffer.lights[lightIndex], worldPos, lightDistance, lightIntensity);
 
 		vec3 diffuse = computeDiffuseLambertian(mat, L, normal);
 		if (mat.textureId >= 0)
@@ -196,25 +168,62 @@ vec3 shadeGltfObject(RtInstance rtInstance)
 
 	const int materialIndex = primitive.materialIndex;
 	const GltfMaterial mat = gltfMaterialBuffer.materials[materialIndex];
-	const vec2 baseColorUV = primitive.baseColorTextureSet == 0 ? uv0 : uv1;
 
 	vec4 baseColor = mat.baseColorFactor;
-	if (primitive.baseColorTextureSet >= 0)
-	{
-		baseColor *= texture(nonuniformEXT(colorMap[materialIndex]), baseColorUV);
-	}
-
 	float perceptualRoughness = mat.roughnessFactor;
 	float metallic = mat.metallicFactor;
-	if (mat.physicalDescriptorTextureSet >= 0)
+
+	if (mat.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
 	{
-		const vec2 mrUV = mat.physicalDescriptorTextureSet == 0 ? uv0 : uv1;
-		const vec4 mrSample = texture(nonuniformEXT(physicalDescriptorMap[materialIndex]), mrUV);
-		perceptualRoughness = mrSample.g * mat.roughnessFactor;
-		metallic = mrSample.b * mat.metallicFactor;
+		if (mat.physicalDescriptorTextureSet >= 0)
+		{
+			const vec2 mrUV = mat.physicalDescriptorTextureSet == 0 ? uv0 : uv1;
+			const vec4 mrSample = textureLod(nonuniformEXT(physicalDescriptorMap[materialIndex]), mrUV, 0.0);
+			perceptualRoughness = mrSample.g * perceptualRoughness;
+			metallic = mrSample.b * metallic;
+		}
+		else
+		{
+			perceptualRoughness = clamp(perceptualRoughness, c_MinRoughness, 1.0);
+			metallic = clamp(metallic, 0.0, 1.0);
+		}
+
+		if (mat.baseColorTextureSet >= 0)
+		{
+			const vec2 baseColorUV = mat.baseColorTextureSet == 0 ? uv0 : uv1;
+			baseColor = SRGBtoLINEAR(textureLod(nonuniformEXT(colorMap[materialIndex]), baseColorUV, 0.0)) * mat.baseColorFactor;
+		}
+		else
+		{
+			baseColor = mat.baseColorFactor;
+		}
 	}
-	perceptualRoughness = clamp(perceptualRoughness, 0.05, 1.0);
-	metallic = clamp(metallic, 0.0, 1.0);
+
+	if (mat.workflow == PBR_WORKFLOW_SPECULAR_GLOSINESS)
+	{
+		if (mat.physicalDescriptorTextureSet >= 0)
+		{
+			perceptualRoughness = 1.0 - textureLod(nonuniformEXT(physicalDescriptorMap[materialIndex]), uv0, 0.0).a;
+		}
+		else
+		{
+			perceptualRoughness = 0.0;
+		}
+
+		const float epsilon = 1e-6;
+		vec4 diffuseSample = SRGBtoLINEAR(textureLod(nonuniformEXT(colorMap[materialIndex]), uv0, 0.0));
+		vec3 specularSample = SRGBtoLINEAR(textureLod(nonuniformEXT(physicalDescriptorMap[materialIndex]), uv0, 0.0)).rgb;
+		float maxSpecular = max(max(specularSample.r, specularSample.g), specularSample.b);
+
+		metallic = pbrConvertMetallic(diffuseSample.rgb, specularSample, maxSpecular);
+
+		vec3 baseColorDiffusePart = diffuseSample.rgb * ((1.0 - maxSpecular) / (1.0 - c_MinRoughness) / max(1.0 - metallic, epsilon)) * mat.diffuseFactor.rgb;
+		vec3 baseColorSpecularPart = specularSample - (vec3(c_MinRoughness) * (1.0 - metallic) * (1.0 / max(metallic, epsilon))) * mat.specularFactor.rgb;
+		baseColor = vec4(mix(baseColorDiffusePart, baseColorSpecularPart, metallic * metallic), diffuseSample.a);
+	}
+
+	const vec4 vertexColor = v0.color * barycentrics.x + v1.color * barycentrics.y + v2.color * barycentrics.z;
+	baseColor *= vertexColor;
 
 	// Tangent-space normal mapping. Ray tracing has no screen-space derivatives, so build the
 	// tangent from the hit triangle's world-space edges and the normal map's UV set.
@@ -249,33 +258,35 @@ vec3 shadeGltfObject(RtInstance rtInstance)
 				tangentNormal.xy *= mat.normalScale;
 				tangentNormal = normalize(tangentNormal);
 				normal = normalize(mat3(T, B, normal) * tangentNormal);
-
 			}
 		}
 	}
 
-	const vec3 albedo = baseColor.rgb;
 	if (primitive.doubleSided != 0 && dot(normal, gl_WorldRayDirectionEXT) > 0.0)
 	{
 		normal = -normal;
 	}
 
+	const vec3 f0 = vec3(0.04);
+	vec3 diffuseColor = baseColor.rgb * (vec3(1.0) - f0);
+	diffuseColor *= 1.0 - metallic;
+
+	const float alphaRoughness = perceptualRoughness * perceptualRoughness;
+	vec3 specularColor = mix(f0, baseColor.rgb, metallic);
+
+	float reflectance = max(max(specularColor.r, specularColor.g), specularColor.b);
+	float reflectance90 = clamp(reflectance * 25.0, 0.0, 1.0);
+	vec3 specularEnvironmentR0 = specularColor;
+	vec3 specularEnvironmentR90 = vec3(1.0) * reflectance90;
+
 	const vec3 viewDir = normalize(-gl_WorldRayDirectionEXT);
-	const float NdotV = max(dot(normal, viewDir), 0.001);
-	const vec3 f0 = mix(vec3(0.04), albedo, metallic);
-	const vec3 diffuseColor = albedo * (1.0 - metallic);
 
 	vec3 outputColor = vec3(0.0);
 	for (int lightIndex = 0; lightIndex < pushConstant.lightCount; ++lightIndex)
 	{
 		float lightDistance;
 		float lightIntensity;
-		const vec3 L = computeLightDirection(lightIndex, worldPos, lightDistance, lightIntensity);
-		const float NdotL = max(dot(normal, L), 0.0);
-		if (NdotL <= 0.0)
-		{
-			continue;
-		}
+		const vec3 L = computeLightDirection(lightBuffer.lights[lightIndex], worldPos, lightDistance, lightIntensity);
 
 		float attenuation = 1.0;
 		const vec3 origin = worldPos + normal * 0.001;
@@ -285,22 +296,48 @@ vec3 shadeGltfObject(RtInstance rtInstance)
 		}
 
 		const vec3 H = normalize(viewDir + L);
-		const float VdotH = max(dot(viewDir, H), 0.0);
-		const float D = D_TrowbridgeReitzGGX(normal, H, perceptualRoughness);
-		const float G = G_Smith(normal, viewDir, L, perceptualRoughness);
-		const vec3 F = F_Schlick(VdotH, f0);
-		const vec3 specular = D * G * F / (4.0 * NdotV * NdotL + 0.001);
-		const vec3 diffuse = diffuseColor / 3.14159265;
+		float NdotL = clamp(dot(normal, L), 0.001, 1.0);
+		float NdotV = clamp(abs(dot(normal, viewDir)), 0.001, 1.0);
+		float NdotH = clamp(dot(normal, H), 0.0, 1.0);
+		float LdotH = clamp(dot(L, H), 0.0, 1.0);
+		float VdotH = clamp(dot(viewDir, H), 0.0, 1.0);
 
-		const vec3 radiance = lightBuffer.lights[lightIndex].color * lightIntensity * attenuation;
-		outputColor += radiance * (diffuse + specular) * NdotL;
+		PBRInfo pbrInputs = PBRInfo(
+			NdotL,
+			NdotV,
+			NdotH,
+			LdotH,
+			VdotH,
+			perceptualRoughness,
+			metallic,
+			specularEnvironmentR0,
+			specularEnvironmentR90,
+			alphaRoughness,
+			diffuseColor,
+			specularColor
+		);
+
+		const vec3 F = pbrSpecularReflection(pbrInputs);
+		const float G = pbrGeometricOcclusion(pbrInputs);
+		const float D = pbrMicrofacetDistribution(pbrInputs);
+
+		const vec3 diffuseContrib = (1.0 - F) * pbrDiffuse(pbrInputs);
+		const vec3 specContrib = F * G * D / (4.0 * NdotL * NdotV);
+
+		outputColor += NdotL * lightIntensity * lightBuffer.lights[lightIndex].color * attenuation * (diffuseContrib + specContrib);
+	}
+
+	if (mat.occlusionTextureSet >= 0)
+	{
+		const vec2 aoUV = mat.occlusionTextureSet == 0 ? uv0 : uv1;
+		outputColor *= textureLod(nonuniformEXT(aoMap[materialIndex]), aoUV, 0.0).r;
 	}
 
 	vec3 emissive = mat.emissiveFactor.rgb * mat.emissiveStrength;
 	if (mat.emissiveTextureSet >= 0)
 	{
 		const vec2 emissiveUV = mat.emissiveTextureSet == 0 ? uv0 : uv1;
-		emissive *= SRGBtoLINEAR(texture(nonuniformEXT(emissiveMap[materialIndex]), emissiveUV)).rgb;
+		emissive *= SRGBtoLINEAR(textureLod(nonuniformEXT(emissiveMap[materialIndex]), emissiveUV, 0.0)).rgb;
 	}
 	outputColor += emissive;
 

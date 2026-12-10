@@ -1,5 +1,9 @@
 #version 460
 
+#extension GL_GOOGLE_include_directive : enable
+
+#include "../color.glsl"
+
 // Temporal anti-aliasing resolve and display transform.
 //
 // The scene color is HDR (RGBA16F). This pass applies the shared exposure and tone mapping,
@@ -21,39 +25,12 @@ layout(push_constant) uniform PostProcessPushConstant
 
 layout(location = 0) out vec4 outColor;
 
-vec3 Uncharted2Tonemap(vec3 x)
-{
-	const float A = 0.15;
-	const float B = 0.50;
-	const float C = 0.10;
-	const float D = 0.20;
-	const float E = 0.02;
-	const float F = 0.30;
-	return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
-}
-
 // Exposure + filmic tone mapping. The result is linear display-referred color in [0, 1].
 vec3 toDisplayLinear(vec3 hdrColor)
 {
 	const float whitePoint = 11.2;
 	const vec3 exposed = hdrColor * pushConstant.brightness;
 	return clamp(Uncharted2Tonemap(exposed) / Uncharted2Tonemap(vec3(whitePoint)), 0.0, 1.0);
-}
-
-vec3 linearToSRGB(vec3 color)
-{
-	color = clamp(color, 0.0, 1.0);
-	const vec3 low = color * 12.92;
-	const vec3 high = 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055;
-	return mix(low, high, step(vec3(0.0031308), color));
-}
-
-vec3 sRGBToLinear(vec3 color)
-{
-	color = clamp(color, 0.0, 1.0);
-	const vec3 low = color / 12.92;
-	const vec3 high = pow((color + 0.055) / 1.055, vec3(2.4));
-	return mix(low, high, step(vec3(0.04045), color));
 }
 
 void main()

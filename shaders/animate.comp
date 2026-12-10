@@ -5,7 +5,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_buffer_reference2 : require
 
-#include "common.glsl"
+#include "gpu_types.glsl"
 
 layout(constant_id = 0) const uint workGroupSize = 64u;
 layout(local_size_x_id = 0) in;

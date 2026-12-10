@@ -46,6 +46,7 @@ struct GltfVertexFetch
 	vec3 normal;
 	vec2 uv0;
 	vec2 uv1;
+	vec4 color;
 };
 
 const uint gltfVertexStrideInFloats = 22u; // 88 bytes
@@ -58,6 +59,7 @@ GltfVertexFetch fetchGltfVertex(GltfVertexBuffer vertexBuffer, uint vertexIndex)
 	vertex.normal = vec3(vertexBuffer.data[base + 3u], vertexBuffer.data[base + 4u], vertexBuffer.data[base + 5u]);
 	vertex.uv0 = vec2(vertexBuffer.data[base + 6u], vertexBuffer.data[base + 7u]);
 	vertex.uv1 = vec2(vertexBuffer.data[base + 8u], vertexBuffer.data[base + 9u]);
+	vertex.color = vec4(vertexBuffer.data[base + 18u], vertexBuffer.data[base + 19u], vertexBuffer.data[base + 20u], vertexBuffer.data[base + 21u]);
 	return vertex;
 }
 

@@ -9,7 +9,7 @@
 
 #extension GL_GOOGLE_include_directive : enable
 
-#include "../common.glsl"
+#include "../gpu_types.glsl"
 #define MAX_NUM_JOINTS 128
 #define MAX_MORPH_TARGETS 16
 

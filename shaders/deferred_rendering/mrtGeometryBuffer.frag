@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 
-#include "../common.glsl"
+#include "../gpu_types.glsl"
 
 // This file is compiled twice by shaders/compile_shaders.bat:
 //   mrtGeometryBuffer.frag.spv          - opaque variant, no ALPHA_TEST
