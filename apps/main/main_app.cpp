@@ -445,12 +445,6 @@ void MainApp::cleanupSwapchain()
 		}
 	}
 
-	// Depth images
-	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
-	{
-		depthImageViews[frame].reset();
-	}
-
 	// Framebuffers
 	for (uint32_t i = 0u; i < maxFramesInFlight; ++i)
 	{
@@ -458,6 +452,12 @@ void MainApp::cleanupSwapchain()
 		frameData.postProcessFramebuffers[i].reset();
 		frameData.geometryBufferFramebuffers[i].reset();
 		frameData.deferredShadingFramebuffers[i].reset();
+	}
+
+	// Depth images, after the framebuffers that reference their views
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		depthImageViews[frame].reset();
 	}
 
 	// Pipelines
@@ -503,10 +503,13 @@ void MainApp::cleanupSwapchain()
 	{
 		lightBuffers[frame].reset();
 		cameraBuffers[frame].reset();
-		previousFrameCameraBuffers[frame].reset();
 		objInstanceBuffers[frame].reset();
-		previousFrameObjInstanceBuffers[frame].reset();
 		particleBuffers[frame].reset();
+	}
+	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
+	{
+		previousFrameCameraBuffers[historyIndex].reset();
+		previousFrameObjInstanceBuffers[historyIndex].reset();
 	}
 	gltfInstanceBuffer.reset();
 	gltfMaterialsBuffer.reset();
@@ -516,11 +519,17 @@ void MainApp::cleanupSwapchain()
 	{
 		globalDescriptorSets[frame].reset();
 		objectDescriptorSets[frame].reset();
-		postProcessingDescriptorSets[frame].reset();
-		taaDescriptorSets[frame].reset();
-		particleComputeDescriptorSets[frame].reset();
 		raytracingDescriptorSets[frame].reset();
+		particleComputeDescriptorSets[frame].reset();
 		geometryBufferDescriptorSets[frame].reset();
+	}
+	for (uint32_t i = 0u; i < postProcessSetCount; ++i)
+	{
+		postProcessingDescriptorSets[i].reset();
+	}
+	for (uint32_t i = 0u; i < taaFrameCount; ++i)
+	{
+		taaDescriptorSets[i].reset();
 	}
 	// textureDescriptorSet.reset(); // Don't need to reset textureDescriptorSet this one up on recreate since the texture data is the same across different swapchain configurations
 	allGltfMaterialSamplersDescriptorSet.reset();
@@ -531,7 +540,6 @@ void MainApp::cleanupSwapchain()
 	{
 		outputImageViews[frame].reset();
 		postProcessImageViews[frame].reset();
-		historyImageViews[frame].reset();
 		velocityImageViews[frame].reset();
 		positionImageViews[frame].reset();
 		normalImageViews[frame].reset();
@@ -539,6 +547,10 @@ void MainApp::cleanupSwapchain()
 		uv1ImageViews[frame].reset();
 		color0ImageViews[frame].reset();
 		materialIndexImageViews[frame].reset();
+	}
+	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
+	{
+		historyImageViews[historyIndex].reset();
 	}
 
 	for (uint32_t i = 0; i < maxFramesInFlight; ++i)
@@ -737,6 +749,14 @@ void MainApp::update()
 		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
+	// The forward pass reads the previous frame's transform snapshots in its vertex shader. Those snapshots are
+	// written by the previous frame's transfer copies, so order that write before the read in this pass.
+	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+		VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+
 	// Invoke compute shader to compute particle positions and velocity
 	computeParticles();
 
@@ -806,7 +826,7 @@ void MainApp::update()
 	// the copy in an earlier submission, so a semaphore cannot order it; a barrier does since submissions to a
 	// queue are ordered.
 	frameData.commandBuffers[currentFrame][1]->imageBarrier(
-		historyImageViews[(currentFrame + maxFramesInFlight - 1u) % maxFramesInFlight]->getImage()->getHandle(),
+		historyImageViews[getHistoryReadIndex()]->getImage()->getHandle(),
 		colorSubresourceRange(),
 		VK_IMAGE_LAYOUT_GENERAL,
 		VK_IMAGE_LAYOUT_GENERAL,
@@ -814,13 +834,6 @@ void MainApp::update()
 		VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_SHADER_READ_BIT);
-
-	// The previous frame's transform snapshots are written by its transfer copies, which may still be executing
-	frameData.commandBuffers[currentFrame][1]->memoryBarrier(
-		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-		VK_ACCESS_2_TRANSFER_WRITE_BIT,
-		VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-		VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
 
 	frameData.commandBuffers[currentFrame][1]->beginRenderPass(*postRenderPass.renderPass, *(frameData.postProcessFramebuffers[currentFrame]), swapchain->getProperties().imageExtent, {}, VK_SUBPASS_CONTENTS_INLINE);
 	postProcess();
@@ -871,12 +884,12 @@ void MainApp::update()
 
 	// Prepare the historyImage as a transfer destination
 	const VkImageMemoryBarrier2 historyImageToTransferBarrier = imageMemoryBarrier(
-		historyImageViews[currentFrame]->getImage()->getHandle(),
+		historyImageViews[getHistoryWriteIndex()]->getImage()->getHandle(),
 		subresourceRange,
 		VK_IMAGE_LAYOUT_GENERAL,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, // Wait for the resolve pass to finish reading the history
-		VK_ACCESS_2_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, // This history slot was last written by an earlier transfer copy
+		VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 		VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
@@ -898,7 +911,7 @@ void MainApp::update()
 	// color, otherwise moving windows leave trails behind
 	if (taaActive)
 	{
-		vkCmdCopyImage(frameData.commandBuffers[currentFrame][2]->getHandle(), postProcessImageViews[currentFrame]->getImage()->getHandle(), VK_IMAGE_LAYOUT_GENERAL, historyImageViews[currentFrame]->getImage()->getHandle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &outputImageCopyRegion);
+		vkCmdCopyImage(frameData.commandBuffers[currentFrame][2]->getHandle(), postProcessImageViews[currentFrame]->getImage()->getHandle(), VK_IMAGE_LAYOUT_GENERAL, historyImageViews[getHistoryWriteIndex()]->getImage()->getHandle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &outputImageCopyRegion);
 	}
 
 	// Store the transforms used by this frame so next frame's velocity buffer can reproject against them
@@ -906,13 +919,13 @@ void MainApp::update()
 	cameraBufferCopyRegion.srcOffset = 0ull;
 	cameraBufferCopyRegion.dstOffset = 0ull;
 	cameraBufferCopyRegion.size = sizeof(CameraData);
-	vkCmdCopyBuffer(frameData.commandBuffers[currentFrame][2]->getHandle(), cameraBuffers[currentFrame]->getHandle(), previousFrameCameraBuffers[currentFrame]->getHandle(), 1, &cameraBufferCopyRegion);
+	vkCmdCopyBuffer(frameData.commandBuffers[currentFrame][2]->getHandle(), cameraBuffers[currentFrame]->getHandle(), previousFrameCameraBuffers[getHistoryWriteIndex()]->getHandle(), 1, &cameraBufferCopyRegion);
 
 	VkBufferCopy objectBufferCopyRegion{};
 	objectBufferCopyRegion.srcOffset = 0ull;
 	objectBufferCopyRegion.dstOffset = 0ull;
 	objectBufferCopyRegion.size = sizeof(ObjInstance) * maxObjInstanceCount;
-	vkCmdCopyBuffer(frameData.commandBuffers[currentFrame][2]->getHandle(), objInstanceBuffers[currentFrame]->getHandle(), previousFrameObjInstanceBuffers[currentFrame]->getHandle(), 1, &objectBufferCopyRegion);
+	vkCmdCopyBuffer(frameData.commandBuffers[currentFrame][2]->getHandle(), objInstanceBuffers[currentFrame]->getHandle(), previousFrameObjInstanceBuffers[getHistoryWriteIndex()]->getHandle(), 1, &objectBufferCopyRegion);
 
 	// Composite the UI over the resolved image, after the history snapshot
 	frameData.commandBuffers[currentFrame][2]->beginRenderPass(*postProcessUiRenderPass.renderPass, *(frameData.postProcessFramebuffers[currentFrame]), swapchain->getProperties().imageExtent, {}, VK_SUBPASS_CONTENTS_INLINE);
@@ -935,7 +948,7 @@ void MainApp::update()
 
 	// Transition the history image back to the general layout
 	const VkImageMemoryBarrier2 historyImageFromTransferBarrier = imageMemoryBarrier(
-		historyImageViews[currentFrame]->getImage()->getHandle(),
+		historyImageViews[getHistoryWriteIndex()]->getImage()->getHandle(),
 		subresourceRange,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 		VK_IMAGE_LAYOUT_GENERAL,
@@ -1011,6 +1024,7 @@ void MainApp::update()
 	}
 
 	currentFrame = (currentFrame + 1) % maxFramesInFlight;
+	++frameCounter;
 }
 
 // TODO: this totally does not work and needs an entire overhaul, also need to handle recreate for raytracing
@@ -1529,7 +1543,7 @@ void MainApp::rasterizeObj()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 2u, 1u, &textureDescriptorSet->getHandle(), 0u, nullptr);
 
 	// Taa data descriptor
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 3u, 1u, &taaDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
+	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 3u, 1u, &taaDescriptorSets[getTaaSetIndex()]->getHandle(), 0u, nullptr);
 
 	// Push constants
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT, 0u, sizeof(TaaPushConstants), &taaPushConstants);
@@ -1604,7 +1618,7 @@ void MainApp::postProcess()
 	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][1]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 
 	// History, velocity and scene color images
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][1]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0, 1, &postProcessingDescriptorSets[currentFrame]->getHandle(), 0, nullptr);
+	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][1]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0, 1, &postProcessingDescriptorSets[getPostProcessSetIndex()]->getHandle(), 0, nullptr);
 
 	// Push constants (image extent, jitter for this frame and the history frame, and the history weight)
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][1]->getHandle(), pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PostProcessPushConstants), &postProcessPushConstants);
@@ -2702,11 +2716,13 @@ void MainApp::createUniformBuffers()
 		cameraBuffers[frame] = Buffer::createHostVisible(*device, sizeof(CameraData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 		setDebugUtilsObjectName(device->getHandle(), cameraBuffers[frame]->getHandle(), "cameraBuffer #" + std::to_string(frame));
 
-		previousFrameCameraBuffers[frame] = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-		setDebugUtilsObjectName(device->getHandle(), previousFrameCameraBuffers[frame]->getHandle(), "previousFrameCameraBuffer #" + std::to_string(frame));
-
 		lightBuffers[frame] = Buffer::createHostVisible(*device, sizeof(LightData) * maxLightCount, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 		setDebugUtilsObjectName(device->getHandle(), lightBuffers[frame]->getHandle(), "lightBuffer #" + std::to_string(frame));
+	}
+	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
+	{
+		previousFrameCameraBuffers[historyIndex] = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		setDebugUtilsObjectName(device->getHandle(), previousFrameCameraBuffers[historyIndex]->getHandle(), "previousFrameCameraBuffer #" + std::to_string(historyIndex));
 	}
 }
 
@@ -2728,9 +2744,11 @@ void MainApp::createSSBOs()
 			sizeof(ObjInstance) * maxObjInstanceCount,
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 		setDebugUtilsObjectName(device->getHandle(), objInstanceBuffers[frame]->getHandle(), "objInstanceBuffer #" + std::to_string(frame));
-
-		previousFrameObjInstanceBuffers[frame] = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-		setDebugUtilsObjectName(device->getHandle(), previousFrameObjInstanceBuffers[frame]->getHandle(), "previousFrameObjInstanceBuffer #" + std::to_string(frame));
+	}
+	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
+	{
+		previousFrameObjInstanceBuffers[historyIndex] = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		setDebugUtilsObjectName(device->getHandle(), previousFrameObjInstanceBuffers[historyIndex]->getHandle(), "previousFrameObjInstanceBuffer #" + std::to_string(historyIndex));
 	}
 
 	gltfInstanceBuffer = Buffer::createHostVisible(
@@ -2818,22 +2836,24 @@ void MainApp::createDescriptorPool()
 
 	// Each glTF material owns a five-sampler set, and the deferred/ray tracing path repeats those five arrays for
 	// every material in the combined buffer (glTF and converted OBJ materials) in one set.
-	const uint32_t combinedImageSamplerCount{ gltfMaterialCount * 5u + to_u32(allGltfMaterials.size()) * 5u + to_u32(textureImageViews.size()) + 16u };
+	const uint32_t combinedMaterialCount{ to_u32(allGltfMaterials.size()) };
+	const uint32_t textureCount{ to_u32(textureImageViews.size()) };
+	const uint32_t modelCount{ to_u32(gltfModelRenderingDataList.size()) };
+
+	// maxSets counts descriptor sets, not descriptors. Deriving it from the descriptor counts over-allocates and
+	// hides a missing binding; enumerate the sets instead.
+	const uint32_t setCount{ 4u * maxFramesInFlight + postProcessSetCount + taaFrameCount + 3u + modelCount + gltfMaterialCount + maxFramesInFlight * gltfMeshNodeCount };
+	const uint32_t uniformBufferCount{ 2u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
+	const uint32_t storageBufferCount{ 3u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
+	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, (gltfMeshNodeCount + 16u) * maxFramesInFlight },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (gltfMeshNodeCount + 1000u) * maxFramesInFlight },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000u * maxFramesInFlight },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, combinedImageSamplerCount * maxFramesInFlight },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformBufferCount },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storageBufferCount },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, combinedImageSamplerCount },
 	};
 
-	uint32_t maxSets = 0u;
-	for (VkDescriptorPoolSize poolSize : poolSizes)
-	{
-		maxSets += poolSize.descriptorCount;
-	}
-
-	descriptorPool = std::make_unique<DescriptorPool>(*device, poolSizes, maxSets, 0);
+	descriptorPool = std::make_unique<DescriptorPool>(*device, poolSizes, setCount, 0);
 }
 
 void MainApp::createDescriptorSets()
@@ -2856,8 +2876,6 @@ void MainApp::createDescriptorSets()
 
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
-		const uint32_t previousFrame = (frame + maxFramesInFlight - 1u) % maxFramesInFlight;
-
 		// Global Data Descriptor Set (camera and lights)
 		globalDescriptorSets[frame] = std::make_unique<DescriptorSet>(*device, *descriptorPool, *globalDescriptorSetLayout);
 		setDebugUtilsObjectName(device->getHandle(), globalDescriptorSets[frame]->getHandle(), "globalDescriptorSet #" + std::to_string(frame));
@@ -2880,35 +2898,6 @@ void MainApp::createDescriptorSets()
 		{
 			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, objInstanceBufferInfo),
 			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfInstanceBufferInfo)
-		});
-
-		// Post Processing Descriptor Set
-		// Bindings 0, 1 and 2 are the history image, velocity image and scene color image respectively. They are
-		// sampled (not loaded/stored) so that the shader never has to declare a storage image format qualifier that
-		// might disagree with the swapchain-derived formats, and so the history can be filtered when it is reprojected.
-		postProcessingDescriptorSets[frame] = std::make_unique<DescriptorSet>(*device, *descriptorPool, *postProcessingDescriptorSetLayout);
-		setDebugUtilsObjectName(device->getHandle(), postProcessingDescriptorSets[frame]->getHandle(), "postProcessingDescriptorSet #" + std::to_string(frame));
-
-		const VkDescriptorImageInfo historyImageInfo{ taaSampler->getHandle(), historyImageViews[previousFrame]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
-		const VkDescriptorImageInfo velocityImageInfo{ taaSampler->getHandle(), velocityImageViews[frame]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
-		const VkDescriptorImageInfo sceneColorImageInfo{ taaSampler->getHandle(), outputImageViews[frame]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
-		postProcessingDescriptorSets[frame]->update(
-		{
-			writeDescriptorImage(postProcessingDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, historyImageInfo),
-			writeDescriptorImage(postProcessingDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, velocityImageInfo),
-			writeDescriptorImage(postProcessingDescriptorSets[frame]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneColorImageInfo)
-		});
-
-		// TAA Descriptor Set; frame f reads the snapshots written by frame f-1
-		taaDescriptorSets[frame] = std::make_unique<DescriptorSet>(*device, *descriptorPool, *taaDescriptorSetLayout);
-		setDebugUtilsObjectName(device->getHandle(), taaDescriptorSets[frame]->getHandle(), "taaDescriptorSet #" + std::to_string(frame));
-
-		const VkDescriptorBufferInfo previousFrameCameraBufferInfo{ previousFrameCameraBuffers[previousFrame]->getHandle(), 0u, sizeof(CameraData) };
-		const VkDescriptorBufferInfo previousFrameObjInstanceBufferInfo{ previousFrameObjInstanceBuffers[previousFrame]->getHandle(), 0u, sizeof(ObjInstance) * maxObjInstanceCount };
-		taaDescriptorSets[frame]->update(
-		{
-			writeDescriptorBuffer(taaDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, previousFrameCameraBufferInfo),
-			writeDescriptorBuffer(taaDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, previousFrameObjInstanceBufferInfo)
 		});
 
 		// Particle Buffer Descriptor Set
@@ -2943,6 +2932,49 @@ void MainApp::createDescriptorSets()
 			geometryBufferWrites.push_back(writeDescriptorImage(geometryBufferDescriptorSets[frame]->getHandle(), to_u32(i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, geometryDataImageInfos[i]));
 		}
 		geometryBufferDescriptorSets[frame]->update(geometryBufferWrites);
+	}
+
+	// Post-processing and TAA sets live on independent rings. The post set depends on the frame slot (velocity and
+	// scene color) and the TAA phase (history), so it needs maxFramesInFlight * taaFrameCount combinations.
+	for (uint32_t slot = 0u; slot < maxFramesInFlight; ++slot)
+	{
+		for (uint32_t phase = 0u; phase < taaFrameCount; ++phase)
+		{
+			const uint32_t setIndex = slot * taaFrameCount + phase;
+			const uint32_t historyIndex = (phase + maxFramesInFlight) % taaFrameCount;
+
+			// Bindings 0, 1 and 2 are the history image, velocity image and scene color image respectively. They are
+			// sampled (not loaded/stored) so that the shader never has to declare a storage image format qualifier that
+			// might disagree with the swapchain-derived formats, and so the history can be filtered when it is reprojected.
+			postProcessingDescriptorSets[setIndex] = std::make_unique<DescriptorSet>(*device, *descriptorPool, *postProcessingDescriptorSetLayout);
+			setDebugUtilsObjectName(device->getHandle(), postProcessingDescriptorSets[setIndex]->getHandle(), "postProcessingDescriptorSet #" + std::to_string(setIndex));
+
+			const VkDescriptorImageInfo historyImageInfo{ taaSampler->getHandle(), historyImageViews[historyIndex]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+			const VkDescriptorImageInfo velocityImageInfo{ taaSampler->getHandle(), velocityImageViews[slot]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+			const VkDescriptorImageInfo sceneColorImageInfo{ taaSampler->getHandle(), outputImageViews[slot]->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+			postProcessingDescriptorSets[setIndex]->update(
+			{
+				writeDescriptorImage(postProcessingDescriptorSets[setIndex]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, historyImageInfo),
+				writeDescriptorImage(postProcessingDescriptorSets[setIndex]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, velocityImageInfo),
+				writeDescriptorImage(postProcessingDescriptorSets[setIndex]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneColorImageInfo)
+			});
+		}
+	}
+
+	// TAA Descriptor Sets; a set is reused every taaFrameCount frames and binds the snapshots written one frame earlier.
+	for (uint32_t phase = 0u; phase < taaFrameCount; ++phase)
+	{
+		const uint32_t previousIndex = (phase + maxFramesInFlight) % taaFrameCount;
+		taaDescriptorSets[phase] = std::make_unique<DescriptorSet>(*device, *descriptorPool, *taaDescriptorSetLayout);
+		setDebugUtilsObjectName(device->getHandle(), taaDescriptorSets[phase]->getHandle(), "taaDescriptorSet #" + std::to_string(phase));
+
+		const VkDescriptorBufferInfo previousFrameCameraBufferInfo{ previousFrameCameraBuffers[previousIndex]->getHandle(), 0u, sizeof(CameraData) };
+		const VkDescriptorBufferInfo previousFrameObjInstanceBufferInfo{ previousFrameObjInstanceBuffers[previousIndex]->getHandle(), 0u, sizeof(ObjInstance) * maxObjInstanceCount };
+		taaDescriptorSets[phase]->update(
+		{
+			writeDescriptorBuffer(taaDescriptorSets[phase]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, previousFrameCameraBufferInfo),
+			writeDescriptorBuffer(taaDescriptorSets[phase]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, previousFrameObjInstanceBufferInfo)
+		});
 	}
 
 	// Per-Material descriptor sets. The bindless sampler arrays are indexed by the combined material index, so
@@ -3595,7 +3627,6 @@ void MainApp::createImageResourcesForFrames()
 		{
 			{ "outputImage", VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &outputImageViews[frame], true },
 			{ "postProcessImage", swapchainFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &postProcessImageViews[frame], true },
-			{ "historyImage", swapchainFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &historyImageViews[frame], true },
 			{ "velocityImage", VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &velocityImageViews[frame], true },
 			{ "positionImage", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &positionImageViews[frame], false },
 			{ "normalImage", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &normalImageViews[frame], false },
@@ -3626,6 +3657,26 @@ void MainApp::createImageResourcesForFrames()
 					VK_ACCESS_2_NONE));
 			}
 		}
+	}
+
+	// TAA history is a separate ring: frame N reads the image frame N-1 wrote, so it needs one slot
+	// more than the command-buffer ring.
+	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
+	{
+		std::unique_ptr<Image> image = std::make_unique<Image>(*device, swapchainFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
+		historyImageViews[historyIndex] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, swapchainFormat);
+		setDebugUtilsObjectName(device->getHandle(), historyImageViews[historyIndex]->getImage()->getHandle(), "historyImage #" + std::to_string(historyIndex));
+		setDebugUtilsObjectName(device->getHandle(), historyImageViews[historyIndex]->getHandle(), "historyImageView #" + std::to_string(historyIndex));
+
+		initialBarriers.push_back(imageMemoryBarrier(
+			historyImageViews[historyIndex]->getImage()->getHandle(),
+			colorSubresourceRange(),
+			VK_IMAGE_LAYOUT_UNDEFINED,
+			VK_IMAGE_LAYOUT_GENERAL,
+			VK_PIPELINE_STAGE_2_NONE,
+			VK_ACCESS_2_NONE,
+			VK_PIPELINE_STAGE_2_NONE,
+			VK_ACCESS_2_NONE));
 	}
 
 	CommandBuffer commandBuffer{ *frameData.commandPools[0], VK_COMMAND_BUFFER_LEVEL_PRIMARY };
@@ -4595,8 +4646,10 @@ void MainApp::createRaytracingDescriptorSets()
 		outputImageInfo.imageView = outputImageViews[frame]->getHandle();
 		outputImageInfo.sampler = {};
 
-		const VkDescriptorBufferInfo rtInstanceBufferInfo{ m_rtInstanceBuffers[frame]->getHandle(), 0u, std::max<VkDeviceSize>(m_rtInstances[frame].size() * sizeof(RtInstance), sizeof(RtInstance)) };
-		const VkDescriptorBufferInfo gltfPrimitiveBufferInfo{ m_gltfPrimitiveBuffers[frame]->getHandle(), 0u, std::max<VkDeviceSize>(m_gltfPrimitiveData[frame].size() * sizeof(GltfRtPrimitive), sizeof(GltfRtPrimitive)) };
+		// The buffers are allocated with at least one byte when the lists are empty; the descriptor range must not
+		// exceed the allocation.
+		const VkDescriptorBufferInfo rtInstanceBufferInfo{ m_rtInstanceBuffers[frame]->getHandle(), 0u, std::min(m_rtInstanceBuffers[frame]->getSize(), std::max<VkDeviceSize>(m_rtInstances[frame].size() * sizeof(RtInstance), sizeof(RtInstance))) };
+		const VkDescriptorBufferInfo gltfPrimitiveBufferInfo{ m_gltfPrimitiveBuffers[frame]->getHandle(), 0u, std::min(m_gltfPrimitiveBuffers[frame]->getSize(), std::max<VkDeviceSize>(m_gltfPrimitiveData[frame].size() * sizeof(GltfRtPrimitive), sizeof(GltfRtPrimitive))) };
 
 		raytracingDescriptorSets[frame]->update(
 		{
@@ -4606,20 +4659,6 @@ void MainApp::createRaytracingDescriptorSets()
 			writeDescriptorBuffer(raytracingDescriptorSets[frame]->getHandle(), 3u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfPrimitiveBufferInfo)
 		});
 	}
-}
-
-// Writes the output image to the descriptor set, Required when changing resolution
-void MainApp::updateRaytracingDescriptorSet()
-{
-	VkDescriptorImageInfo outputImageInfo{};
-	outputImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	outputImageInfo.imageView = outputImageViews[currentFrame]->getHandle();
-	outputImageInfo.sampler = {};
-
-	raytracingDescriptorSets[currentFrame]->update(
-	{
-		writeDescriptorImage(raytracingDescriptorSets[currentFrame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outputImageInfo)
-	});
 }
 
 // Pipeline for the ray tracer: raygen, miss, shadow miss, closest hit and any hit

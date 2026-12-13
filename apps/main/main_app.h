@@ -80,6 +80,10 @@ namespace vulkr
 // Every mutable render target, buffer, descriptor set and acceleration structure is duplicated per frame, so
 // update() only waits for the slot it is reusing. Two resources keep FIFO acquire/present cycling.
 constexpr uint32_t maxFramesInFlight{ 2u };
+// TAA reads a resource written by the previous frame, so history and previous-frame snapshots need one more
+// slot than the frame ring. Reusing an F-slot ring lets frame N+2 overwrite data frame N+1 still reads.
+constexpr uint32_t taaFrameCount{ maxFramesInFlight + 1u };
+constexpr uint32_t postProcessSetCount{ maxFramesInFlight * taaFrameCount };
 
 /*
  * Command buffer 1: Used for setup before core rendering loop; we ensure all the setup is done before we use it again for the compute/offscreen pass
@@ -515,9 +519,9 @@ private:
 	// Per-frame buffers (indexed by currentFrame)
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> lightBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> cameraBuffers;
-	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> previousFrameCameraBuffers;
+	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameCameraBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> objInstanceBuffers;
-	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> previousFrameObjInstanceBuffers;
+	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameObjInstanceBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> particleBuffers;
 	// Setup-only buffers
 	std::unique_ptr<Buffer> gltfInstanceBuffer;
@@ -525,10 +529,10 @@ private:
 
 	std::vector<GltfMaterial> allGltfMaterials{};
 
-	// Per-frame render targets and history (indexed by currentFrame)
+	// Per-frame render targets (indexed by currentFrame); TAA history uses its own taaFrameCount ring
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> outputImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> postProcessImageViews;
-	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> historyImageViews;
+	std::array<std::unique_ptr<ImageView>, taaFrameCount> historyImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> velocityImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> positionImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> normalImageViews;
@@ -538,11 +542,11 @@ private:
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> materialIndexImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> depthImageViews;
 
-	// Per-frame descriptor sets (indexed by currentFrame)
+	// Per-frame descriptor sets; post-processing and TAA sets use their own rings
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> globalDescriptorSets;
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> objectDescriptorSets;
-	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> postProcessingDescriptorSets;
-	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> taaDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, postProcessSetCount> postProcessingDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, taaFrameCount> taaDescriptorSets;
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> particleComputeDescriptorSets;
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> raytracingDescriptorSets;
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> geometryBufferDescriptorSets;
@@ -552,6 +556,13 @@ private:
 	std::unique_ptr<DescriptorSet> gltfMaterialDescriptorSet;
 
 	size_t currentFrame{ 0 };
+	uint64_t frameCounter{ 0 };
+
+	uint32_t getHistoryWriteIndex() const { return static_cast<uint32_t>(frameCounter % taaFrameCount); }
+	// The previous frame wrote this slot; TAA reads it before the current slot is overwritten
+	uint32_t getHistoryReadIndex() const { return static_cast<uint32_t>((frameCounter + maxFramesInFlight) % taaFrameCount); }
+	uint32_t getTaaSetIndex() const { return static_cast<uint32_t>(frameCounter % taaFrameCount); }
+	uint32_t getPostProcessSetIndex() const { return to_u32(currentFrame) * taaFrameCount + static_cast<uint32_t>(frameCounter % taaFrameCount); }
 
 	RenderingTechnique activeRenderingTechnique{ RenderingTechnique::FORWARD };
 	bool temporalAntiAliasingEnabled{ false };
@@ -746,7 +757,6 @@ private:
 	void createRaytracingDescriptorLayout();
 	void createRaytracingDescriptorSets();
 
-	void updateRaytracingDescriptorSet();
 	void createRaytracingPipeline();
 	void createRaytracingShaderBindingTable(); // https://www.willusher.io/graphics/2019/11/20/the-sbt-three-ways is a great resource on how the SBT works and how we should be organizing our shaders into primary and occlusion hit groups
 
