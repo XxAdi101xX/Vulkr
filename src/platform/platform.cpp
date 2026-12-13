@@ -27,6 +27,20 @@
 namespace vulkr
 {
 
+namespace
+{
+
+std::string windowTitleBase(const Application &application)
+{
+#ifdef VULKR_DEBUG
+	return application.getName() + " [Debug]";
+#else
+	return application.getName() + " [Release]";
+#endif
+}
+
+} // namespace
+
 void Platform::initialize(std::unique_ptr<Application> &&applicationToOwn)
 {
 	if (applicationToOwn == nullptr)
@@ -46,7 +60,7 @@ void Platform::initialize(std::unique_ptr<Application> &&applicationToOwn)
 	spdlog::flush_on(spdlog::level::err);
 	LOGI("Logger initialized");
 
-	window = std::make_unique<Window>(*this, this->application->getName());
+	window = std::make_unique<Window>(*this, windowTitleBase(*this->application));
 }
 
 void Platform::prepareApplication() const
@@ -94,7 +108,7 @@ void Platform::createSurface(VkInstance instance)
 
 void Platform::updateWindowTitle(float fps) const
 {
-	std::string title = application->getName() + " [FPS: " + std::to_string(static_cast<int>(fps + 0.5f));
+	std::string title = windowTitleBase(*application) + " [FPS: " + std::to_string(static_cast<int>(fps + 0.5f));
 	const float uncappedFps = application->getUncappedFps();
 	if (uncappedFps > 0.0f)
 	{
