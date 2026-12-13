@@ -23,6 +23,8 @@
 #include "queue.h"
 #include "device.h"
 
+#include "common/helpers.h"
+
 namespace vulkr
 {
 
@@ -84,6 +86,21 @@ bool Queue::canSupportPresentation() const
 bool Queue::supportsQueueFlags(VkQueueFlags desiredQueueFlags) const
 {
 	return (properties.queueFlags & desiredQueueFlags) == desiredQueueFlags;
+}
+
+void Queue::submit(const VkSubmitInfo2 &submitInfo, VkFence fence)
+{
+	VK_CHECK(vkQueueSubmit2KHR(handle, 1u, &submitInfo, fence));
+}
+
+void Queue::submit(const std::vector<VkSubmitInfo2> &submitInfos, VkFence fence)
+{
+	VK_CHECK(vkQueueSubmit2KHR(handle, to_u32(submitInfos.size()), submitInfos.data(), fence));
+}
+
+void Queue::waitIdle()
+{
+	VK_CHECK(vkQueueWaitIdle(handle));
 }
 
 } // namespace vulkr

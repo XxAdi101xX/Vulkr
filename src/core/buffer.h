@@ -28,12 +28,27 @@ namespace vulkr
 {
 
 class Device;
+class Queue;
+class CommandPool;
 
 class Buffer
 {
 public:
 	Buffer(Device &device, VkBufferCreateInfo bufferInfo, VmaAllocationCreateInfo memoryInfo, VkDeviceSize minAlignment = 0);
 	~Buffer();
+
+	/**
+	 * Creates a device-local buffer and uploads data into it through a host-visible staging buffer.
+	 * data may be nullptr when dataSize is zero.
+	 */
+	static std::unique_ptr<Buffer> createDeviceLocal(
+		Device &device,
+		Queue &queue,
+		CommandPool &commandPool,
+		const void *data,
+		VkDeviceSize dataSize,
+		VkBufferUsageFlags usage,
+		VkDeviceSize minAlignment = 0);
 
 	Buffer(Buffer &&other);
 

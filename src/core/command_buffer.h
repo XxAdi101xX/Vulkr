@@ -29,9 +29,25 @@ namespace vulkr
 
 class CommandPool;
 class Device;
+class Queue;
+class Buffer;
+class Image;
 class RenderPass;
 class Framebuffer;
 class Subpass;
+
+/* Describes a layout transition of one image, including the stage and access scopes that bracket it */
+VkImageMemoryBarrier2 imageMemoryBarrier(
+	VkImage image,
+	const VkImageSubresourceRange &subresourceRange,
+	VkImageLayout oldLayout,
+	VkImageLayout newLayout,
+	VkPipelineStageFlags2 srcStageMask,
+	VkAccessFlags2 srcAccessMask,
+	VkPipelineStageFlags2 dstStageMask,
+	VkAccessFlags2 dstAccessMask,
+	uint32_t srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	uint32_t dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED);
 
 class CommandBuffer
 {
@@ -69,6 +85,32 @@ public:
 	void endRenderPass();
 
 	void reset();
+
+	/* Submits the ended command buffer to the queue and waits until the queue is idle */
+	void submitAndWait(Queue &queue, VkFence fence = VK_NULL_HANDLE);
+
+	/* Inserts a global memory barrier */
+	void memoryBarrier(VkPipelineStageFlags2 srcStageMask, VkAccessFlags2 srcAccessMask, VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask);
+
+	/* Transitions one image between layouts and synchronizes the accesses on either side */
+	void imageBarrier(
+		VkImage image,
+		const VkImageSubresourceRange &subresourceRange,
+		VkImageLayout oldLayout,
+		VkImageLayout newLayout,
+		VkPipelineStageFlags2 srcStageMask,
+		VkAccessFlags2 srcAccessMask,
+		VkPipelineStageFlags2 dstStageMask,
+		VkAccessFlags2 dstAccessMask);
+
+	/* Submits several image barriers in one pipeline barrier call */
+	void imageBarriers(const std::vector<VkImageMemoryBarrier2> &barriers);
+
+	/* Records a buffer-to-buffer copy into the command buffer */
+	void copyBuffer(const Buffer &srcBuffer, const Buffer &dstBuffer, VkDeviceSize size);
+
+	/* Records a buffer-to-image copy into the command buffer; the image must already be in the transfer destination layout */
+	void copyBufferToImage(const Buffer &srcBuffer, const Image &dstImage, uint32_t width, uint32_t height);
 private:
 	VkCommandBuffer handle{ VK_NULL_HANDLE };
 

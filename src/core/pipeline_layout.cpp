@@ -28,7 +28,7 @@
 namespace vulkr
 {
 
-PipelineLayout::PipelineLayout(Device &device, const std::vector<ShaderModule> &shaderModules, std::vector<VkDescriptorSetLayout> &descriptorSetLayoutHandles, std::vector<VkPushConstantRange> &pushConstantRangeHandles) :
+PipelineLayout::PipelineLayout(Device &device, const std::vector<ShaderModule> &shaderModules, const std::vector<VkDescriptorSetLayout> &descriptorSetLayoutHandles, const std::vector<VkPushConstantRange> &pushConstantRangeHandles) :
 	device{ device },
 	shaderModules{ shaderModules }
 {

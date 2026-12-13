@@ -30,15 +30,67 @@
 namespace vulkr
 {
 
+VkWriteDescriptorSet writeDescriptorBuffer(
+	VkDescriptorSet descriptorSet,
+	uint32_t binding,
+	VkDescriptorType descriptorType,
+	const VkDescriptorBufferInfo &bufferInfo,
+	uint32_t arrayElement,
+	uint32_t descriptorCount)
+{
+	VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	write.dstSet = descriptorSet;
+	write.dstBinding = binding;
+	write.dstArrayElement = arrayElement;
+	write.descriptorType = descriptorType;
+	write.descriptorCount = descriptorCount;
+	write.pBufferInfo = &bufferInfo;
+	return write;
+}
+
+VkWriteDescriptorSet writeDescriptorImage(
+	VkDescriptorSet descriptorSet,
+	uint32_t binding,
+	VkDescriptorType descriptorType,
+	const VkDescriptorImageInfo &imageInfo,
+	uint32_t arrayElement,
+	uint32_t descriptorCount)
+{
+	VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	write.dstSet = descriptorSet;
+	write.dstBinding = binding;
+	write.dstArrayElement = arrayElement;
+	write.descriptorType = descriptorType;
+	write.descriptorCount = descriptorCount;
+	write.pImageInfo = &imageInfo;
+	return write;
+}
+
 DescriptorSet::DescriptorSet(Device &device, VkDescriptorSetAllocateInfo allocateInfo) :
 	device{ device }
 {
 	VK_CHECK(vkAllocateDescriptorSets(device.getHandle(), &allocateInfo, &handle));
 }
 
+DescriptorSet::DescriptorSet(Device &device, DescriptorPool &descriptorPool, DescriptorSetLayout &descriptorSetLayout) :
+	device{ device }
+{
+	VkDescriptorSetAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	allocateInfo.descriptorPool = descriptorPool.getHandle();
+	allocateInfo.descriptorSetCount = 1u;
+	allocateInfo.pSetLayouts = &descriptorSetLayout.getHandle();
+
+	VK_CHECK(vkAllocateDescriptorSets(device.getHandle(), &allocateInfo, &handle));
+}
+
 const VkDescriptorSet &DescriptorSet::getHandle() const
 {
 	return handle;
+}
+
+void DescriptorSet::update(const std::vector<VkWriteDescriptorSet> &writes) const
+{
+	vkUpdateDescriptorSets(device.getHandle(), to_u32(writes.size()), writes.data(), 0u, nullptr);
 }
 
 } // namespace vulkr

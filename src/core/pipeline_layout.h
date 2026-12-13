@@ -34,7 +34,7 @@ class DescriptorSetLayout;
 class PipelineLayout
 {
 public:
-	PipelineLayout(Device &device, const std::vector<ShaderModule> &shaderModules, std::vector<VkDescriptorSetLayout> &descriptorSetLayoutHandles, std::vector<VkPushConstantRange> &pushConstantRangeHandles);
+	PipelineLayout(Device &device, const std::vector<ShaderModule> &shaderModules, const std::vector<VkDescriptorSetLayout> &descriptorSetLayoutHandles, const std::vector<VkPushConstantRange> &pushConstantRangeHandles);
 	~PipelineLayout();
 
 	PipelineLayout(const PipelineLayout &) = delete;

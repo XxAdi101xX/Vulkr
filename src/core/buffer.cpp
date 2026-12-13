@@ -21,13 +21,62 @@
  */
 
 #include <algorithm>
+#include <memory>
 
 #include "buffer.h"
 #include "device.h"
 #include "command_buffer.h"
+#include "command_pool.h"
+#include "queue.h"
 
 namespace vulkr
 {
+
+std::unique_ptr<Buffer> Buffer::createDeviceLocal(
+	Device &device,
+	Queue &queue,
+	CommandPool &commandPool,
+	const void *data,
+	VkDeviceSize dataSize,
+	VkBufferUsageFlags usage,
+	VkDeviceSize minAlignment)
+{
+	const VkDeviceSize bufferSize = std::max<VkDeviceSize>(dataSize, 1ull);
+
+	VkBufferCreateInfo stagingBufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	stagingBufferInfo.size = bufferSize;
+	stagingBufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	stagingBufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VmaAllocationCreateInfo stagingMemoryInfo{};
+	stagingMemoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+
+	Buffer stagingBuffer{ device, stagingBufferInfo, stagingMemoryInfo };
+	if (dataSize > 0ull)
+	{
+		stagingBuffer.update(static_cast<const uint8_t *>(data), static_cast<size_t>(dataSize));
+		stagingBuffer.flush();
+	}
+
+	VkBufferCreateInfo bufferInfo = stagingBufferInfo;
+	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | usage;
+
+	VmaAllocationCreateInfo memoryInfo{};
+	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+
+	std::unique_ptr<Buffer> buffer = std::make_unique<Buffer>(device, bufferInfo, memoryInfo, minAlignment);
+
+	if (dataSize > 0ull)
+	{
+		CommandBuffer commandBuffer{ commandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY };
+		commandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+		commandBuffer.copyBuffer(stagingBuffer, *buffer, bufferSize);
+		commandBuffer.end();
+		commandBuffer.submitAndWait(queue);
+	}
+
+	return buffer;
+}
 
 Buffer::Buffer(Device &device, VkBufferCreateInfo bufferInfo, VmaAllocationCreateInfo memoryInfo, VkDeviceSize minAlignment) :
 	device{ device },

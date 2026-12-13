@@ -22,6 +22,9 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "common/vulkan_common.h"
 
 namespace vulkr
@@ -45,5 +48,15 @@ private:
 	Device &device;
 	VkSampler handle{ VK_NULL_HANDLE };
 };
+
+/* Creates a sampler with the given filtering and addressing; anisotropy uses the device maximum */
+std::unique_ptr<Sampler> createSampler(
+	Device &device,
+	VkFilter magFilter,
+	VkFilter minFilter,
+	VkSamplerAddressMode addressMode,
+	VkSamplerMipmapMode mipmapMode,
+	bool anisotropy = false,
+	VkBorderColor borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK);
 
 } // namespace vulkr

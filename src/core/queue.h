@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common/vulkan_common.h"
 
 namespace vulkr
@@ -61,11 +63,14 @@ public:
 	/* Checks whether the queue supports all specified queue flags */
 	bool supportsQueueFlags(VkQueueFlags desiredQueueFlags) const;
 
-	/* TODO
-	- add submit command
-	- add present command
-	- add a wait idle command?
-	*/
+	/* Submits one submit info to the queue */
+	void submit(const VkSubmitInfo2 &submitInfo, VkFence fence = VK_NULL_HANDLE);
+
+	/* Submits several submit infos to the queue in order */
+	void submit(const std::vector<VkSubmitInfo2> &submitInfos, VkFence fence = VK_NULL_HANDLE);
+
+	/* Blocks until all submitted work on this queue has finished */
+	void waitIdle();
 
 private:
 	/* The queue handle */

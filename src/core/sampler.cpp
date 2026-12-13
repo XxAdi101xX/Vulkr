@@ -22,9 +22,39 @@
 
 #include "sampler.h"
 #include "device.h"
+#include "physical_device.h"
 
 namespace vulkr
 {
+
+std::unique_ptr<Sampler> createSampler(
+	Device &device,
+	VkFilter magFilter,
+	VkFilter minFilter,
+	VkSamplerAddressMode addressMode,
+	VkSamplerMipmapMode mipmapMode,
+	bool anisotropy,
+	VkBorderColor borderColor)
+{
+	VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+	samplerInfo.magFilter = magFilter;
+	samplerInfo.minFilter = minFilter;
+	samplerInfo.addressModeU = addressMode;
+	samplerInfo.addressModeV = addressMode;
+	samplerInfo.addressModeW = addressMode;
+	samplerInfo.anisotropyEnable = anisotropy ? VK_TRUE : VK_FALSE;
+	samplerInfo.maxAnisotropy = anisotropy ? device.getPhysicalDevice().getProperties().limits.maxSamplerAnisotropy : 1.0f;
+	samplerInfo.borderColor = borderColor;
+	samplerInfo.unnormalizedCoordinates = VK_FALSE;
+	samplerInfo.compareEnable = VK_FALSE;
+	samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
+	samplerInfo.mipmapMode = mipmapMode;
+	samplerInfo.mipLodBias = 0.0f;
+	samplerInfo.minLod = 0.0f;
+	samplerInfo.maxLod = 0.0f;
+
+	return std::make_unique<Sampler>(device, samplerInfo);
+}
 
 Sampler::Sampler(Device &device, const VkSamplerCreateInfo &samplerInfo) : device{ device }
 {

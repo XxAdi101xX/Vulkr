@@ -22,6 +22,9 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "common/vulkan_common.h"
 
 namespace vulkr
@@ -31,10 +34,29 @@ class Device;
 class DescriptorSetLayout;
 class DescriptorPool;
 
+/* Builds a write that points a buffer binding at a buffer range */
+VkWriteDescriptorSet writeDescriptorBuffer(
+	VkDescriptorSet descriptorSet,
+	uint32_t binding,
+	VkDescriptorType descriptorType,
+	const VkDescriptorBufferInfo &bufferInfo,
+	uint32_t arrayElement = 0u,
+	uint32_t descriptorCount = 1u);
+
+/* Builds a write that points an image binding at an image view and sampler */
+VkWriteDescriptorSet writeDescriptorImage(
+	VkDescriptorSet descriptorSet,
+	uint32_t binding,
+	VkDescriptorType descriptorType,
+	const VkDescriptorImageInfo &imageInfo,
+	uint32_t arrayElement = 0u,
+	uint32_t descriptorCount = 1u);
+
 class DescriptorSet
 {
 public:
 	DescriptorSet(Device &device, VkDescriptorSetAllocateInfo allocateInfo);
+	DescriptorSet(Device &device, DescriptorPool &descriptorPool, DescriptorSetLayout &descriptorSetLayout);
 	~DescriptorSet() = default;
 
 	// The descriptor set handle will be destroyed when the pool is reset
@@ -44,6 +66,9 @@ public:
 	DescriptorSet &operator=(DescriptorSet &&) = delete;
 
 	const VkDescriptorSet &getHandle() const;
+
+	/* Applies a group of descriptor writes to this set */
+	void update(const std::vector<VkWriteDescriptorSet> &writes) const;
 private:
 	Device &device;
 
