@@ -305,6 +305,13 @@ struct MrtGeometryBufferPushConstants
 	float baseColorAlpha{ 1.0f };
 } mrtGeometryBufferPushConstants;
 
+// OBJ geometry is drawn with its own MRT pipeline, so it only needs the start of the model's block in the
+// combined material buffer; the per-triangle material comes from the instance's material-index buffer address.
+struct MrtGeometryBufferObjPushConstants
+{
+	int materialOffset{ 0 };
+} mrtGeometryBufferObjPushConstants;
+
 struct DeferredShadingPushConstants
 {
 	glm::vec3 cameraPos;
@@ -324,9 +331,15 @@ struct ObjModelRenderingData
 	std::unique_ptr<Buffer> indexBuffer;
 	std::unique_ptr<Buffer> materialsBuffer;
 	std::unique_ptr<Buffer> materialsIndexBuffer;
+	// Start of this model's converted materials in allGltfMaterials, alongside the glTF materials
+	uint32_t materialBufferOffset{ 0 };
+	// OBJ diffuse texture index per material (-1 when untextured); resolved against txtOffset in the bindless set
+	std::vector<int32_t> materialTextureIDs;
 };
 
-enum PBRWorkflows { PBR_WORKFLOW_METALLIC_ROUGHNESS = 0, PBR_WORKFLOW_SPECULAR_GLOSINESS = 1 };
+// PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES reuses the metallic-roughness lighting path for converted OBJ
+// materials, whose diffuse textures are stored in SRGB image views (the sampler has already decoded them).
+enum PBRWorkflows { PBR_WORKFLOW_METALLIC_ROUGHNESS = 0, PBR_WORKFLOW_SPECULAR_GLOSINESS = 1, PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES = 2 };
 
 // Holds all of the necessary rendering data to display a .gltf file model
 struct GltfModelRenderingData
@@ -580,6 +593,7 @@ private:
 		PipelineData computeParticleIntegrate;
 		PipelineData rayTracing;
 		PipelineData mrtGeometryBuffer;
+		PipelineData mrtGeometryBufferObj;
 		PipelineData mrtGeometryBufferDoubleSided;
 		PipelineData mrtGeometryBufferAlphaTest;
 		PipelineData mrtGeometryBufferAlphaTestDoubleSided;
@@ -617,6 +631,7 @@ private:
 	void dataUpdatePerFrame();
 	void updateGltfAnimations(float deltaTime);
 	void rasterizeObj();
+	void rasterizeObjDeferred();
 	void rasterizeGltf();
 	void initiateDeferredShadingPass();
 	void postProcess();

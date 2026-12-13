@@ -160,6 +160,8 @@ void MainApp::cleanupSwapchain()
 	pipelines.rayTracing.pipelineState.reset();
 	pipelines.mrtGeometryBuffer.pipeline.reset();
 	pipelines.mrtGeometryBuffer.pipelineState.reset();
+	pipelines.mrtGeometryBufferObj.pipeline.reset();
+	pipelines.mrtGeometryBufferObj.pipelineState.reset();
 	pipelines.mrtGeometryBufferDoubleSided.pipeline.reset();
 	pipelines.mrtGeometryBufferDoubleSided.pipelineState.reset();
 	pipelines.mrtGeometryBufferAlphaTest.pipeline.reset();
@@ -565,6 +567,7 @@ void MainApp::update()
 		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
 
 		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*mrtGeometryBufferRenderPass.renderPass, *(frameData.geometryBufferFramebuffers[currentFrame]), swapchain->getProperties().imageExtent, geometryBufferFramebufferClearValues, VK_SUBPASS_CONTENTS_INLINE);
+		rasterizeObjDeferred();
 		rasterizeGltf();
 		frameData.commandBuffers[currentFrame][0]->endRenderPass();
 	}
@@ -1624,6 +1627,43 @@ void MainApp::rasterizeObj()
 	}
 
 	debugUtilEndLabel(frameData.commandBuffers[currentFrame][0]->getHandle());
+}
+
+void MainApp::rasterizeObjDeferred()
+{
+	debugUtilBeginLabel(frameData.commandBuffers[currentFrame][0]->getHandle(), "Rasterize OBJ G-buffer");
+
+	PipelineData &pipelineData = pipelines.mrtGeometryBufferObj;
+	const VkCommandBuffer commandBuffer = frameData.commandBuffers[currentFrame][0]->getHandle();
+
+	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
+
+	// Global data (camera) and object data (per-instance transforms and material buffer addresses)
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &globalDescriptorSet->getHandle(), 0u, nullptr);
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &objectDescriptorSet->getHandle(), 0u, nullptr);
+
+	uint64_t lastObjIndex{ 0ull };
+	for (uint32_t index = 0u; index < objInstances.size(); index++)
+	{
+		ObjModelRenderingData &objModelRenderingData = objModelRenderingDataList[objInstances[index].objIndex];
+		// Bind the vertex and index buffers and the model's material range if the instance model is different from the previous one
+		if (index == 0u || objInstances[index].objIndex != lastObjIndex)
+		{
+			VkBuffer vertexBuffers[] = { objModelRenderingData.vertexBuffer->getHandle() };
+			VkDeviceSize offsets[] = { 0ull };
+			vkCmdBindVertexBuffers(commandBuffer, 0u, 1u, vertexBuffers, offsets);
+			vkCmdBindIndexBuffer(commandBuffer, objModelRenderingData.indexBuffer->getHandle(), 0ull, VK_INDEX_TYPE_UINT32);
+
+			mrtGeometryBufferObjPushConstants.materialOffset = static_cast<int>(objModelRenderingData.materialBufferOffset);
+			vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(MrtGeometryBufferObjPushConstants), &mrtGeometryBufferObjPushConstants);
+
+			lastObjIndex = objInstances[index].objIndex;
+		}
+
+		vkCmdDrawIndexed(commandBuffer, to_u32(objModelRenderingData.indicesCount), 1u, 0u, 0, index);
+	}
+
+	debugUtilEndLabel(commandBuffer);
 }
 
 void MainApp::postProcess()
@@ -2922,6 +2962,56 @@ void MainApp::createMrtGeometryBufferPipeline()
 	pipelines.mrtGeometryBufferDoubleSided = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false, VK_CULL_MODE_NONE);
 	pipelines.mrtGeometryBufferAlphaTest = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true, VK_CULL_MODE_BACK_BIT);
 	pipelines.mrtGeometryBufferAlphaTestDoubleSided = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBufferAlphaTest.frag.spv", true, VK_CULL_MODE_NONE);
+
+	// OBJ geometry shares the G-buffer render pass, attachments and raster state, but uses the OBJ vertex layout
+	// (position, normal, UV) and resolves per-triangle material indices through the instance's buffer address.
+	VertexInputState objVertexInputState{};
+	VkVertexInputBindingDescription objBindingDescription{};
+	objBindingDescription.binding = 0u;
+	objBindingDescription.stride = sizeof(VertexObj);
+	objBindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	objVertexInputState.bindingDescriptions.emplace_back(objBindingDescription);
+
+	VkVertexInputAttributeDescription objPositionAttributeDescription{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) };
+	VkVertexInputAttributeDescription objNormalAttributeDescription{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, normal) };
+	VkVertexInputAttributeDescription objUVAttributeDescription{ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(VertexObj, textureCoordinate) };
+	objVertexInputState.attributeDescriptions.emplace_back(objPositionAttributeDescription);
+	objVertexInputState.attributeDescriptions.emplace_back(objNormalAttributeDescription);
+	objVertexInputState.attributeDescriptions.emplace_back(objUVAttributeDescription);
+
+	std::shared_ptr<ShaderSource> objVertexShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBufferObj.vert.spv");
+	std::shared_ptr<ShaderSource> objFragmentShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBufferObj.frag.spv");
+	VkSpecializationInfo objVertexSpecializationInfo{};
+	VkSpecializationInfo objFragmentSpecializationInfo{};
+
+	std::vector<ShaderModule> objShaderModules;
+	objShaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, objVertexSpecializationInfo, objVertexShader);
+	objShaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, objFragmentSpecializationInfo, objFragmentShader);
+
+	std::vector<VkDescriptorSetLayout> objDescriptorSetLayoutHandles{
+		globalDescriptorSetLayout->getHandle(),
+		objectDescriptorSetLayout->getHandle()
+	};
+
+	std::vector<VkPushConstantRange> objPushConstantRangeHandles;
+	VkPushConstantRange objPushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferObjPushConstants) };
+	objPushConstantRangeHandles.push_back(objPushConstantRange);
+
+	std::unique_ptr<GraphicsPipelineState> objPipelineState = std::make_unique<GraphicsPipelineState>(
+		std::make_unique<PipelineLayout>(*device, objShaderModules, objDescriptorSetLayoutHandles, objPushConstantRangeHandles),
+		*mrtGeometryBufferRenderPass.renderPass,
+		objVertexInputState,
+		inputAssemblyState,
+		viewportState,
+		rasterizationState,
+		multisampleState,
+		depthStencilState,
+		colorBlendState,
+		dynamicStates
+	);
+	std::unique_ptr<GraphicsPipeline> objPipeline = std::make_unique<GraphicsPipeline>(*device, *objPipelineState, nullptr);
+	pipelines.mrtGeometryBufferObj.pipelineState = std::move(objPipelineState);
+	pipelines.mrtGeometryBufferObj.pipeline = std::move(objPipeline);
 }
 
 
@@ -3978,8 +4068,9 @@ void MainApp::createDescriptorPool()
 		gltfMaterialCount += to_u32(gltfModelRenderingData.gltfModel.materials.size());
 	}
 
-	// Each material owns a five-sampler set, and the deferred path repeats those five arrays for every material in one set.
-	const uint32_t combinedImageSamplerCount{ gltfMaterialCount * 10u + to_u32(textureImageViews.size()) + 16u };
+	// Each glTF material owns a five-sampler set, and the deferred/ray tracing path repeats those five arrays for
+	// every material in the combined buffer (glTF and converted OBJ materials) in one set.
+	const uint32_t combinedImageSamplerCount{ gltfMaterialCount * 5u + to_u32(allGltfMaterials.size()) * 5u + to_u32(textureImageViews.size()) + 16u };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gltfMeshNodeCount + 16u },
@@ -4291,12 +4382,20 @@ void MainApp::createDescriptorSets()
 	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
 
 
-	// Per-Material descriptor sets
-	std::vector<VkDescriptorImageInfo> colorMaps;
-	std::vector<VkDescriptorImageInfo> physicalDescriptorMaps;
-	std::vector<VkDescriptorImageInfo> normalMaps;
-	std::vector<VkDescriptorImageInfo> aoMaps;
-	std::vector<VkDescriptorImageInfo> emissiveMaps;
+	// Per-Material descriptor sets. The bindless sampler arrays are indexed by the combined material index, so
+	// OBJ materials (appended to allGltfMaterials when their model loaded) fill the same arrays as the glTF ones.
+	// TODO currently we're passing in the textureImageViews[0] (could use historyImageView) as the "default" but it shouldn't be used based on the flag in GltfMaterial; 
+	// should check if this works, this also assumes that there is atelast one texture
+	VkDescriptorImageInfo defaultEmptyDescriptorImageInfo{};
+	defaultEmptyDescriptorImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	defaultEmptyDescriptorImageInfo.imageView = textureImageViews[0]->getHandle();
+	defaultEmptyDescriptorImageInfo.sampler = textureSampler->getHandle();
+
+	std::vector<VkDescriptorImageInfo> colorMaps(allGltfMaterials.size(), defaultEmptyDescriptorImageInfo);
+	std::vector<VkDescriptorImageInfo> physicalDescriptorMaps(allGltfMaterials.size(), defaultEmptyDescriptorImageInfo);
+	std::vector<VkDescriptorImageInfo> normalMaps(allGltfMaterials.size(), defaultEmptyDescriptorImageInfo);
+	std::vector<VkDescriptorImageInfo> aoMaps(allGltfMaterials.size(), defaultEmptyDescriptorImageInfo);
+	std::vector<VkDescriptorImageInfo> emissiveMaps(allGltfMaterials.size(), defaultEmptyDescriptorImageInfo);
 
 	for (auto &gltfModelToRender : gltfModelRenderingDataList)
 	{
@@ -4308,13 +4407,6 @@ void MainApp::createDescriptorSets()
 			descriptorSetAllocInfo.pSetLayouts = &gltfMaterialSamplersDescriptorSetLayout->getHandle();
 			descriptorSetAllocInfo.descriptorSetCount = 1u;
 			VK_CHECK(vkAllocateDescriptorSets(device->getHandle(), &descriptorSetAllocInfo, &material.descriptorSet));
-
-			// TODO currently we're passing in the textureImageViews[0] (could use historyImageView) as the "default" but it shouldn't be used based on the flag in GltfMaterial; 
-			// should check if this works, this also assumes that there is atelast one texture
-			VkDescriptorImageInfo defaultEmptyDescriptorImageInfo{};
-			defaultEmptyDescriptorImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			defaultEmptyDescriptorImageInfo.imageView = textureImageViews[0]->getHandle();
-			defaultEmptyDescriptorImageInfo.sampler = textureSampler->getHandle();
 
 			const uint32_t perMaterialTextureCount = 5u;
 			std::array<VkDescriptorImageInfo, perMaterialTextureCount> imageDescriptors = {
@@ -4364,12 +4456,13 @@ void MainApp::createDescriptorSets()
 
 			vkUpdateDescriptorSets(device->getHandle(), static_cast<uint32_t>(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, NULL);
 
-			// Populate samplers
-			colorMaps.push_back(imageDescriptors[0]);
-			physicalDescriptorMaps.push_back(imageDescriptors[1]);
-			normalMaps.push_back(imageDescriptors[2]);
-			aoMaps.push_back(imageDescriptors[3]);
-			emissiveMaps.push_back(imageDescriptors[4]);
+			// Populate samplers at this material's slot in the combined arrays
+			const uint32_t combinedMaterialIndex = gltfModelToRender.materialBufferOffset + material.index;
+			colorMaps[combinedMaterialIndex] = imageDescriptors[0];
+			physicalDescriptorMaps[combinedMaterialIndex] = imageDescriptors[1];
+			normalMaps[combinedMaterialIndex] = imageDescriptors[2];
+			aoMaps[combinedMaterialIndex] = imageDescriptors[3];
+			emissiveMaps[combinedMaterialIndex] = imageDescriptors[4];
 		}
 
 		// Model node (matrices)
@@ -4405,6 +4498,20 @@ void MainApp::createDescriptorSets()
 			writeDescriptorSet.pBufferInfo = &gltfMaterialBufferInfo;
 			vkUpdateDescriptorSets(device->getHandle(), 1, &writeDescriptorSet, 0, nullptr);
 
+		}
+	}
+
+	// OBJ materials only contribute their diffuse texture as the base colour map; the remaining maps stay at the
+	// default image because their texture sets are -1 in the converted material.
+	for (auto &objModelToRender : objModelRenderingDataList)
+	{
+		for (size_t materialIndex = 0u; materialIndex < objModelToRender.materialTextureIDs.size(); ++materialIndex)
+		{
+			const int32_t textureID = objModelToRender.materialTextureIDs[materialIndex];
+			if (textureID >= 0)
+			{
+				colorMaps[objModelToRender.materialBufferOffset + materialIndex] = textureImageInfos[objModelToRender.txtOffset + static_cast<uint64_t>(textureID)];
+			}
 		}
 	}
 
@@ -4579,6 +4686,29 @@ void MainApp::setupSynchronizationObjects()
 	}
 }
 
+// Converts a Wavefront material into the combined material buffer the deferred shading pass (and the deferred
+// G-buffer) index. OBJ shading has no metallic/roughness textures, so the metallic-roughness workflow with the
+// shininess mapping used by the forward/ray tracing Cook-Torrance path is the closest representation.
+static GltfMaterial createDeferredObjMaterial(const MaterialObj &material)
+{
+	GltfMaterial deferredMaterial{};
+	deferredMaterial.baseColorFactor = glm::vec4(material.diffuse, material.dissolve);
+	deferredMaterial.emissiveFactor = glm::vec4(0.0f); // The forward and ray tracing OBJ paths ignore emission
+	deferredMaterial.workflow = static_cast<float>(PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES);
+	deferredMaterial.colorTextureSet = material.textureID >= 0 ? 0 : -1;
+	deferredMaterial.PhysicalDescriptorTextureSet = -1;
+	deferredMaterial.normalTextureSet = -1;
+	deferredMaterial.occlusionTextureSet = -1;
+	deferredMaterial.emissiveTextureSet = -1;
+	deferredMaterial.metallicFactor = 0.0f;
+	deferredMaterial.roughnessFactor = glm::clamp(1.0f - (material.shininess - 4.0f) / 252.0f, 0.05f, 1.0f);
+	deferredMaterial.alphaMask = 0.0f;
+	deferredMaterial.alphaMaskCutoff = 0.0f;
+	deferredMaterial.emissiveStrength = 0.0f;
+	deferredMaterial.normalScale = 1.0f;
+	return deferredMaterial;
+}
+
 void MainApp::loadObjModel(const std::string &objFilePath)
 {
 	ObjModelRenderingData objModelRenderingData;
@@ -4591,6 +4721,16 @@ void MainApp::loadObjModel(const std::string &objFilePath)
 		m.ambient = glm::pow(m.ambient, glm::vec3(2.2f));
 		m.diffuse = glm::pow(m.diffuse, glm::vec3(2.2f));
 		m.specular = glm::pow(m.specular, glm::vec3(2.2f));
+	}
+
+	// Append the converted materials in load order; the deferred pass resolves them as materialBufferOffset +
+	// local material index, exactly like glTF primitives resolve their model's block.
+	objModelRenderingData.materialBufferOffset = to_u32(allGltfMaterials.size());
+	objModelRenderingData.materialTextureIDs.reserve(objLoader.materials.size());
+	for (const MaterialObj &material : objLoader.materials)
+	{
+		allGltfMaterials.push_back(createDeferredObjMaterial(material));
+		objModelRenderingData.materialTextureIDs.push_back(material.textureID);
 	}
 
 	objModelRenderingData.verticesCount = to_u32(objLoader.vertices.size());

@@ -9,6 +9,9 @@ const float M_PI = 3.141592653589793;
 const float c_MinRoughness = 0.04;
 const float PBR_WORKFLOW_METALLIC_ROUGHNESS = 0.0;
 const float PBR_WORKFLOW_SPECULAR_GLOSINESS = 1.0;
+// Metallic-roughness with base colour textures that are already decoded to linear by the sampler (OBJ textures
+// live in SRGB image views, unlike glTF textures which are UNORM and decoded in the shader).
+const float PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES = 2.0;
 
 // Encapsulate the various inputs used by the various functions in the shading equation
 struct PBRInfo

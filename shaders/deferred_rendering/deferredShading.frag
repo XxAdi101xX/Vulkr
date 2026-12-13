@@ -138,7 +138,7 @@ void main()
 	float perceptualRoughness = material.roughnessFactor;
 	float metallic = material.metallicFactor;
 
-	if (material.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
+	if (material.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS || material.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES)
 	{
 		if (material.physicalDescriptorTextureSet > -1)
 		{
@@ -154,7 +154,14 @@ void main()
 
 		if (material.baseColorTextureSet > -1)
 		{
-			baseColor = SRGBtoLINEAR(SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet, sampledUV0, sampledUV1)) * material.baseColorFactor;
+			vec4 baseColorSample = SAMPLE_MATERIAL_TEXTURE(nonuniformEXT(colorMap[sampledMaterialIndex]), material.baseColorTextureSet, sampledUV0, sampledUV1);
+			// Converted OBJ materials keep their diffuse textures in SRGB image views, so the sampler already
+			// returned linear colour; glTF color maps are UNORM and are decoded here instead.
+			if (material.workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
+			{
+				baseColorSample = SRGBtoLINEAR(baseColorSample);
+			}
+			baseColor = baseColorSample * material.baseColorFactor;
 		}
 		else
 		{
