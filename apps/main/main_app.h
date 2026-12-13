@@ -747,6 +747,8 @@ private:
 	const VkBufferUsageFlags m_rayTracingBufferUsageFlags = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
 	std::unique_ptr<Buffer> m_rtSBTBuffer; // The raytracing shader binding table
+	VkDeviceAddress m_rtSbtAddress{ 0 };
+	uint32_t m_rtSbtGroupSize{ 0 };
 
 	// Raytracing helpers
 	VkDeviceAddress getBlasDeviceAddress(uint64_t blasId);

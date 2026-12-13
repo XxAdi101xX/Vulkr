@@ -4933,6 +4933,11 @@ void MainApp::createRaytracingShaderBindingTable()
 		VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
 		device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
 	setDebugUtilsObjectName(device->getHandle(), m_rtSBTBuffer->getHandle(), "SBT Buffer");
+
+	VkBufferDeviceAddressInfo bufferDeviceAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	bufferDeviceAddressInfo.buffer = m_rtSBTBuffer->getHandle();
+	m_rtSbtAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
+	m_rtSbtGroupSize = groupSizeAligned;
 }
 
 void MainApp::raytrace()
@@ -4955,19 +4960,11 @@ void MainApp::raytrace()
 		0, sizeof(RaytracingPushConstants), &raytracingPushConstants);
 
 
-	// Size of a program identifier
-	uint32_t groupSize = align_up(device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupHandleSize, device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
-	uint32_t groupStride = groupSize;
-
-	VkBufferDeviceAddressInfo bufferDeviceAddressInfo = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR };
-	bufferDeviceAddressInfo.buffer = m_rtSBTBuffer->getHandle();
-	VkDeviceAddress sbtAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
-
 	std::array<VkStridedDeviceAddressRegionKHR, 4> strideAddresses{
-		VkStridedDeviceAddressRegionKHR{sbtAddress + 0u * groupSize, groupStride, groupSize * 1},  // raygen
-		VkStridedDeviceAddressRegionKHR{sbtAddress + 1u * groupSize, groupStride, groupSize * 2},  // miss
-		VkStridedDeviceAddressRegionKHR{sbtAddress + 3u * groupSize, groupStride, groupSize * 1},  // hit
-		VkStridedDeviceAddressRegionKHR{0u, 0u, 0u}                                                // callable
+		VkStridedDeviceAddressRegionKHR{m_rtSbtAddress + 0u * m_rtSbtGroupSize, m_rtSbtGroupSize, m_rtSbtGroupSize * 1},  // raygen
+		VkStridedDeviceAddressRegionKHR{m_rtSbtAddress + 1u * m_rtSbtGroupSize, m_rtSbtGroupSize, m_rtSbtGroupSize * 2},  // miss
+		VkStridedDeviceAddressRegionKHR{m_rtSbtAddress + 3u * m_rtSbtGroupSize, m_rtSbtGroupSize, m_rtSbtGroupSize * 1},  // hit
+		VkStridedDeviceAddressRegionKHR{0u, 0u, 0u}                                                                       // callable
 	};
 
 	vkCmdTraceRaysKHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &strideAddresses[0], &strideAddresses[1], &strideAddresses[2], &strideAddresses[3],
