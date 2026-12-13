@@ -752,6 +752,7 @@ private:
 	void updateTlasInstances();
 	void recordTlasBuild(CommandBuffer &commandBuffer);
 	void createRaytracingInstanceBuffers();
+	void updateParticleTlasDescriptorSets();
 
 	void createRaytracingDescriptorPool();
 	void createRaytracingDescriptorLayout();

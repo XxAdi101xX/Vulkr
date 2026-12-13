@@ -633,6 +633,7 @@ void MainApp::prepare()
 	buildBlas();
 	buildTlas();
 	createRaytracingInstanceBuffers();
+	updateParticleTlasDescriptorSets();
 	createRaytracingDescriptorPool();
 	createRaytracingDescriptorLayout();
 	createRaytracingDescriptorSets();
@@ -1956,7 +1957,14 @@ void MainApp::createDescriptorSetLayouts()
 	particleBufferLayoutBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	particleBufferLayoutBinding.pImmutableSamplers = nullptr;
 
-	std::vector<VkDescriptorSetLayoutBinding> particleComputeDescriptorSetLayoutBindings{ particleBufferLayoutBinding };
+	VkDescriptorSetLayoutBinding particleTlasBufferLayoutBinding{};
+	particleTlasBufferLayoutBinding.binding = 1u;
+	particleTlasBufferLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	particleTlasBufferLayoutBinding.descriptorCount = 1u;
+	particleTlasBufferLayoutBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	particleTlasBufferLayoutBinding.pImmutableSamplers = nullptr;
+
+	std::vector<VkDescriptorSetLayoutBinding> particleComputeDescriptorSetLayoutBindings{ particleBufferLayoutBinding, particleTlasBufferLayoutBinding };
 	particleComputeDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, particleComputeDescriptorSetLayoutBindings);
 
 	// glTF material sampler descriptor set layout
@@ -2844,7 +2852,7 @@ void MainApp::createDescriptorPool()
 	// hides a missing binding; enumerate the sets instead.
 	const uint32_t setCount{ 4u * maxFramesInFlight + postProcessSetCount + taaFrameCount + 3u + modelCount + gltfMaterialCount + maxFramesInFlight * gltfMeshNodeCount };
 	const uint32_t uniformBufferCount{ 2u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
-	const uint32_t storageBufferCount{ 3u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
+	const uint32_t storageBufferCount{ 4u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
 	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
@@ -4426,7 +4434,7 @@ void MainApp::buildTlas()
 		m_instBuffers[frame] = Buffer::createHostVisible(
 			*device,
 			instanceDescsSizeInBytes,
-			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 			16u); // Alignment expected by the validation layer when geometry.instances.arrayOfPointers is VK_FALSE
 		m_instBuffers[frame]->update(m_accelerationStructureInstances[frame].data(), instanceDescsSizeInBytes);
 		setDebugUtilsObjectName(device->getHandle(), m_instBuffers[frame]->getHandle(), "Instance Buffer #" + std::to_string(frame));
@@ -4490,15 +4498,23 @@ void MainApp::buildTlas()
 
 void MainApp::updateTlasInstances()
 {
-	// The device is idle at this point (one frame in flight), so the compute-updated OBJ transforms can be read.
 	updateGltfRtDeformation();
 
 	const ObjInstance *objectSSBO = static_cast<const ObjInstance *>(objInstanceBuffers[currentFrame]->map());
 	VkAccelerationStructureInstanceKHR *gpuInstances = static_cast<VkAccelerationStructureInstanceKHR *>(m_instBuffers[currentFrame]->map());
 
+	const uint32_t particleBegin = to_u32(computeParticlesPushConstants.startingIndex);
+	const uint32_t particleEnd = particleBegin + to_u32(computeParticlesPushConstants.particleCount);
+
 	for (size_t i = 0; i < m_tlasInstanceSources.size(); ++i)
 	{
 		const TlasInstanceSource &source = m_tlasInstanceSources[i];
+		// Particle transforms are produced by the integrate dispatch below; reading them here would use the
+		// slot's previous contents and lag the TLAS by two frames.
+		if (!source.isGltf && source.instanceIndex >= particleBegin && source.instanceIndex < particleEnd)
+		{
+			continue;
+		}
 		const glm::mat4 transform = source.isGltf
 			? gltfInstances[source.instanceIndex].transform * source.node->mesh->uniformBlock.matrix
 			: objectSSBO[source.instanceIndex].transform;
@@ -4510,9 +4526,11 @@ void MainApp::updateTlasInstances()
 
 void MainApp::recordTlasBuild(CommandBuffer &commandBuffer)
 {
-	// The dynamic vertex buffers and the instance transforms were written from the host this frame
+	// Non-particle instance transforms are written from the host; particle transforms are written by the
+	// integrate dispatch earlier in this command buffer. Order both before the TLAS reads the instance buffer.
 	commandBuffer.memoryBarrier(
-		VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
 	recordGltfBlasRefits(commandBuffer);
@@ -4559,6 +4577,18 @@ void MainApp::createRaytracingInstanceBuffers()
 	{
 		m_rtInstanceBuffers[frame] = createStorageBuffer(m_rtInstances[frame].data(), m_rtInstances[frame].size() * sizeof(RtInstance), "RtInstanceBuffer #" + std::to_string(frame));
 		m_gltfPrimitiveBuffers[frame] = createStorageBuffer(m_gltfPrimitiveData[frame].data(), m_gltfPrimitiveData[frame].size() * sizeof(GltfRtPrimitive), "GltfRtPrimitiveBuffer #" + std::to_string(frame));
+	}
+}
+
+void MainApp::updateParticleTlasDescriptorSets()
+{
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		const VkDescriptorBufferInfo instanceBufferInfo{ m_instBuffers[frame]->getHandle(), 0u, m_instBuffers[frame]->getSize() };
+		particleComputeDescriptorSets[frame]->update(
+		{
+			writeDescriptorBuffer(particleComputeDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, instanceBufferInfo)
+		});
 	}
 }
 

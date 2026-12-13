@@ -32,6 +32,19 @@ layout(std140, set = 1, binding = 0) buffer ObjectBuffer {
 	ObjInstance objects[];
 } objectBuffer;
 
+// Matches VkAccelerationStructureInstanceKHR: three row-major 3x4 transform rows followed by the
+// packed instance fields and the 64-bit acceleration structure reference. Only the transform is written.
+struct TlasInstance
+{
+	mat3x4 transform;
+	uint instanceCustomIndexAndMask;
+	uint offsetAndFlags;
+	uvec2 accelerationStructureReference;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer TlasInstanceBuffer {
+	TlasInstance instances[];
+} tlasInstanceBuffer;
+
 layout(constant_id = 0) const uint workGroupSize = 64u;
 layout(local_size_x_id = 0) in;
 
@@ -59,6 +72,16 @@ void main()
 	particles[(globalInvocationId)].position.xyz = position.xyz + translationMatrix[3].xyz;
 
 
-	objectBuffer.objects[pushConstant.startingIndex + globalInvocationId].transform = translationMatrix * objectBuffer.objects[pushConstant.startingIndex + globalInvocationId].transform;
-	objectBuffer.objects[pushConstant.startingIndex + globalInvocationId].transformIT = transpose(inverse(objectBuffer.objects[pushConstant.startingIndex + globalInvocationId].transform));
+	uint instanceIndex = uint(pushConstant.startingIndex) + globalInvocationId;
+	mat4 transform = translationMatrix * objectBuffer.objects[instanceIndex].transform;
+	objectBuffer.objects[instanceIndex].transform = transform;
+	objectBuffer.objects[instanceIndex].transformIT = transpose(inverse(transform));
+
+	// GLSL stores matrices column-major, while VkTransformMatrixKHR is three row-major 3x4 rows.
+	// Building mat3x4 column by column makes the memory layout match the Vulkan structure.
+	mat3x4 tlasTransform;
+	tlasTransform[0] = vec4(transform[0][0], transform[1][0], transform[2][0], transform[3][0]);
+	tlasTransform[1] = vec4(transform[0][1], transform[1][1], transform[2][1], transform[3][1]);
+	tlasTransform[2] = vec4(transform[0][2], transform[1][2], transform[2][2], transform[3][2]);
+	tlasInstanceBuffer.instances[instanceIndex].transform = tlasTransform;
 }
