@@ -9,6 +9,7 @@
 
 #include "../gpu_types.glsl"
 #include "../pbr.glsl"
+#include "../shadow_sampling.glsl"
 
 layout(constant_id = 0) const uint maxLightCount = 100;
 
@@ -26,6 +27,11 @@ layout(location = 1) out vec4 outVelocity;
 
 layout(buffer_reference, scalar) buffer Materials {WaveFrontMaterial m[]; }; // Array of all materials on an object
 layout(buffer_reference, scalar) buffer MaterialIndices {int i[]; }; // Material ID for each triangle
+
+layout(set = 0, binding = 0) uniform CurrentFrameCameraBuffer {
+	mat4 view;
+	mat4 proj;
+} currentFrameCameraBuffer;
 
 layout(std140, set = 0, binding = 1) uniform LightBuffer {
 	LightData lights[maxLightCount];
@@ -57,6 +63,7 @@ void main() {
     // Vector toward light
     vec3  L;
     float lightIntensity;
+    const float viewDepth = -(currentFrameCameraBuffer.view * vec4(worldPos, 1.0)).z;
     for (int lightIndex = 0; lightIndex < pushConstant.lightCount; ++lightIndex)
     {
         lightIntensity = lightBuffer.lights[lightIndex].intensity;
@@ -92,7 +99,8 @@ void main() {
         //vec3 specular = computeSpecularBlinnPhong(mat, viewDir, L, N);
 
         // Result
-        outputValue += vec3(lightIntensity * lightBuffer.lights[lightIndex].color * (diffuse + specular));
+        const float lightShadowFactor = shadowFactor(lightBuffer.lights[lightIndex], worldPos, N, viewDepth);
+        outputValue += vec3(lightIntensity * lightShadowFactor * lightBuffer.lights[lightIndex].color * (diffuse + specular));
     }
     outColor = vec4(outputValue, 1);
 

@@ -62,6 +62,7 @@ struct LightData
     int type; // 0: point, 1: directional (infinite)
     vec2 rotation; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation
     vec2 blank; // padding
+    ivec4 shadowInfo; // x = point-light shadow slot, or -1 when the light is not shadowed
 };
 
 struct GltfMaterial

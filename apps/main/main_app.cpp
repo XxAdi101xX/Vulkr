@@ -226,6 +226,19 @@ VertexInputState createObjVertexInputState(bool includeColor)
 	return state;
 }
 
+VertexInputState createObjShadowVertexInputState()
+{
+	VertexInputState state{};
+
+	VkVertexInputBindingDescription binding{};
+	binding.binding = 0u;
+	binding.stride = sizeof(VertexObj);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	state.bindingDescriptions.push_back(binding);
+	state.attributeDescriptions.push_back({ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) });
+	return state;
+}
+
 VertexInputState createGltfVertexInputState()
 {
 	using GltfVertex = vulkr::gltf::SceneAsset::Vertex;
@@ -364,6 +377,7 @@ MainApp::~MainApp()
 	textureSampler.reset();
 	gBufferSampler.reset();
 	taaSampler.reset();
+	shadowSampler.reset();
 
 	globalDescriptorSetLayout.reset();
 	objectDescriptorSetLayout.reset();
@@ -458,12 +472,28 @@ void MainApp::cleanupSwapchain()
 		frameData.postProcessFramebuffers[i].reset();
 		frameData.geometryBufferFramebuffers[i].reset();
 		frameData.deferredShadingFramebuffers[i].reset();
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			csmShadowFramebuffers[i][cascade].reset();
+		}
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			pointShadowFramebuffers[i][face].reset();
+		}
 	}
 
 	// Depth images, after the framebuffers that reference their views
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
 		depthImageViews[frame].reset();
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			csmShadowViews[frame][cascade].reset();
+		}
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			pointShadowViews[frame][face].reset();
+		}
 	}
 
 	// Pipelines
@@ -493,11 +523,20 @@ void MainApp::cleanupSwapchain()
 	pipelines.mrtGeometryBufferAlphaTestDoubleSided.pipelineState.reset();
 	pipelines.deferredShading.pipeline.reset();
 	pipelines.deferredShading.pipelineState.reset();
+	pipelines.shadowGltf.pipeline.reset();
+	pipelines.shadowGltf.pipelineState.reset();
+	pipelines.shadowGltfPoint.pipeline.reset();
+	pipelines.shadowGltfPoint.pipelineState.reset();
+	pipelines.shadowObj.pipeline.reset();
+	pipelines.shadowObj.pipelineState.reset();
+	pipelines.shadowObjPoint.pipeline.reset();
+	pipelines.shadowObjPoint.pipelineState.reset();
 
 	// Renderpasses
 	mainRenderPass.reset();
 	mrtGeometryBufferRenderPass.reset();
 	deferredShadingRenderPass.reset();
+	shadowRenderPass.reset();
 	postRenderPass.reset();
 	postProcessUiRenderPass.reset();
 
@@ -509,6 +548,7 @@ void MainApp::cleanupSwapchain()
 	{
 		lightBuffers[frame].reset();
 		cameraBuffers[frame].reset();
+		shadowDataBuffers[frame].reset();
 		objInstanceBuffers[frame].reset();
 		particleBuffers[frame].reset();
 	}
@@ -613,7 +653,10 @@ void MainApp::prepare()
 	createPostProcessUiRenderPass();
 	createMrtGeometryBufferRenderPass();
 	createDeferredShadingRenderPass();
+	createShadowRenderPass();
 	createFramebuffers();
+	createShadowResources();
+	createShadowFramebuffers();
 
 	initializeImGui();
 	loadModels();
@@ -624,6 +667,7 @@ void MainApp::prepare()
 	createPbrRasterizationPipeline();
 	createMrtGeometryBufferPipeline();
 	createDeferredShadingPipeline();
+	createShadowPipelines();
 	createTextureSampler();
 	createGBufferSampler();
 	createTaaSampler();
@@ -704,6 +748,10 @@ void MainApp::update()
 	animateWusonInstances();
 	updateGltfAnimations(getDeltaTime());
 	dataUpdatePerFrame();
+	if (activeRenderingTechnique != RenderingTechnique::RAY_TRACING)
+	{
+		updateShadowData();
+	}
 
 	if (activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
 	{
@@ -788,6 +836,11 @@ void MainApp::update()
 	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
 		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
 		sceneStage, VK_ACCESS_2_SHADER_READ_BIT);
+
+	if (activeRenderingTechnique != RenderingTechnique::RAY_TRACING)
+	{
+		renderShadowMaps();
+	}
 
 	if (activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
 	{
@@ -1551,6 +1604,134 @@ void MainApp::dataUpdatePerFrame()
 	}
 }
 
+void MainApp::updateShadowData()
+{
+	shadowData = ShadowData{};
+
+	const Camera &camera = *cameraController->getCamera();
+	const glm::vec3 cameraPosition = camera.getPosition();
+	const glm::vec3 cameraForward = camera.getViewDirection();
+	const glm::mat4 cameraViewTranspose = glm::transpose(camera.getView());
+	const glm::vec3 cameraRight = glm::vec3(cameraViewTranspose[0]);
+	const glm::vec3 cameraUp = glm::vec3(cameraViewTranspose[1]);
+	const float tanHalfFov = std::tan(glm::radians(camera.getFovY()) * 0.5f);
+	const float aspect = camera.getAspect();
+
+	const LightData *directionalLight = nullptr;
+	for (const LightData &light : sceneLights)
+	{
+		if (light.type == 1)
+		{
+			directionalLight = &light;
+			break;
+		}
+	}
+
+	shadowData.cascadeParams = glm::vec4(0.0015f, 0.03f, 1.0f / static_cast<float>(shadowCascadeSize), 0.02f);
+
+	if (directionalLight)
+	{
+		const glm::vec3 lightDirection = glm::normalize(glm::vec3(
+			std::sin(glm::radians(directionalLight->rotation.x)) * std::cos(glm::radians(directionalLight->rotation.y)),
+			std::sin(glm::radians(directionalLight->rotation.y)),
+			std::cos(glm::radians(directionalLight->rotation.x)) * std::cos(glm::radians(directionalLight->rotation.y))));
+
+		const float nearClip = camera.getClipNear();
+		const float farClip = camera.getClipFar();
+		float cascadeNear = nearClip;
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			const float p = static_cast<float>(cascade + 1u) / static_cast<float>(shadowCascadeCount);
+			const float logSplit = nearClip * std::pow(farClip / nearClip, p);
+			const float uniformSplit = nearClip + (farClip - nearClip) * p;
+			const float cascadeFar = glm::mix(uniformSplit, logSplit, 0.85f);
+			shadowData.cascadeSplits[cascade] = cascadeFar;
+
+			std::array<glm::vec3, 8> corners;
+			for (uint32_t corner = 0u; corner < 8u; ++corner)
+			{
+				const float distance = (corner < 4u) ? cascadeNear : cascadeFar;
+				const float signX = (corner & 1u) ? 1.0f : -1.0f;
+				const float signY = (corner & 2u) ? 1.0f : -1.0f;
+				const glm::vec3 sliceCenter = cameraPosition + cameraForward * distance;
+				corners[corner] = sliceCenter + cameraRight * (signX * tanHalfFov * aspect * distance) + cameraUp * (signY * tanHalfFov * distance);
+			}
+
+			glm::vec3 center{ 0.0f };
+			for (const glm::vec3 &corner : corners)
+			{
+				center += corner;
+			}
+			center /= static_cast<float>(corners.size());
+
+			const glm::vec3 upVector = std::abs(glm::dot(lightDirection, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+				? glm::vec3(1.0f, 0.0f, 0.0f)
+				: glm::vec3(0.0f, 1.0f, 0.0f);
+			const glm::mat4 lightView = glm::lookAt(center + lightDirection * 100.0f, center, upVector);
+
+			glm::vec3 minCorner(std::numeric_limits<float>::max());
+			glm::vec3 maxCorner(std::numeric_limits<float>::lowest());
+			for (const glm::vec3 &corner : corners)
+			{
+				const glm::vec3 lightSpaceCorner = glm::vec3(lightView * glm::vec4(corner, 1.0f));
+				minCorner = glm::min(minCorner, lightSpaceCorner);
+				maxCorner = glm::max(maxCorner, lightSpaceCorner);
+			}
+
+			// Snap the light-space bounds to whole texels to keep cascade edges from crawling as the camera moves.
+			float extentX = maxCorner.x - minCorner.x;
+			float extentY = maxCorner.y - minCorner.y;
+			const float texelSize = std::max(std::max(extentX, extentY) / static_cast<float>(shadowCascadeSize), 1e-4f);
+			minCorner.x = std::floor(minCorner.x / texelSize) * texelSize;
+			minCorner.y = std::floor(minCorner.y / texelSize) * texelSize;
+			extentX = std::ceil(extentX / texelSize) * texelSize;
+			extentY = std::ceil(extentY / texelSize) * texelSize;
+			maxCorner.x = minCorner.x + extentX;
+			maxCorner.y = minCorner.y + extentY;
+
+			const float nearPlane = std::max(-maxCorner.z - 10.0f, 0.01f);
+			const float farPlane = -minCorner.z + 10.0f;
+			const glm::mat4 lightProjection = glm::ortho(minCorner.x, maxCorner.x, minCorner.y, maxCorner.y, nearPlane, farPlane);
+			shadowData.directionalViewProj[cascade] = lightProjection * lightView;
+			cascadeNear = cascadeFar;
+		}
+	}
+
+	for (const LightData &light : sceneLights)
+	{
+		const int shadowSlot = light.shadowInfo.x;
+		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		{
+			continue;
+		}
+
+		const float nearPlane = 0.1f;
+		const float farPlane = 50.0f;
+		shadowData.pointLightPosition[shadowSlot] = glm::vec4(light.position, 0.02f); // w = PCSS light size
+		shadowData.pointLightParams[shadowSlot] = glm::vec4(nearPlane, farPlane, 0.0025f, 1.0f / static_cast<float>(pointShadowMapSize));
+
+		const std::array<glm::vec3, pointShadowFaceCount> faceDirections{
+			glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(-1.0f, 0.0f, 0.0f),
+			glm::vec3(0.0f, 1.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+			glm::vec3(0.0f, 0.0f, 1.0f), glm::vec3(0.0f, 0.0f, -1.0f)
+		};
+		const std::array<glm::vec3, pointShadowFaceCount> faceUps{
+			glm::vec3(0.0f, -1.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+			glm::vec3(0.0f, 0.0f, 1.0f), glm::vec3(0.0f, 0.0f, 1.0f),
+			glm::vec3(0.0f, -1.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)
+		};
+
+		const glm::mat4 pointProjection = glm::perspective(glm::radians(90.0f), 1.0f, nearPlane, farPlane);
+		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
+		{
+			const glm::mat4 pointView = glm::lookAt(light.position, light.position + faceDirections[face], faceUps[face]);
+			shadowData.pointViewProj[static_cast<size_t>(shadowSlot) * pointShadowFaceCount + face] = pointProjection * pointView;
+		}
+	}
+
+	shadowDataBuffers[currentFrame]->update(&shadowData, sizeof(ShadowData));
+}
+
 // TODO: as opposed to doing slot based binding of descriptor sets which leads to multiple vkCmdBindDescriptorSets calls per drawcall, you can use
 // frequency based descriptor sets and use dynamicOffsetCount: see https://zeux.io/2020/02/27/writing-an-efficient-vulkan-renderer/, or just bindless decriptors altogether
 void MainApp::rasterizeObj()
@@ -1634,6 +1815,166 @@ void MainApp::rasterizeObjDeferred()
 		vkCmdDrawIndexed(commandBuffer, to_u32(objModelRenderingData.indicesCount), 1u, 0u, 0, index);
 	}
 
+	debugUtilEndLabel(commandBuffer);
+}
+
+void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
+{
+	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
+	const VkDescriptorSet staticSets[2]{ allGltfMaterialSamplersDescriptorSet->getHandle(), gltfMaterialDescriptorSet->getHandle() };
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 2u, 2u, staticSets, 0u, nullptr);
+
+	ShadowPushConstants pushConstants{};
+	pushConstants.viewProj = viewProj;
+	pushConstants.materialIndex = -1;
+
+	uint64_t lastModelIndex{ std::numeric_limits<uint64_t>::max() };
+	for (uint32_t instanceIndex = 0u; instanceIndex < gltfInstances.size(); ++instanceIndex)
+	{
+		const GltfModelRenderingData &modelData = gltfModelRenderingDataList[gltfInstances[instanceIndex].modelIndex];
+		if (instanceIndex == 0u || gltfInstances[instanceIndex].modelIndex != lastModelIndex)
+		{
+			const VkBuffer vertexBuffer = modelData.gltfModel.vertexBuffer->getHandle();
+			const VkDeviceSize offset = 0ull;
+			vkCmdBindVertexBuffers(commandBuffer, 0u, 1u, &vertexBuffer, &offset);
+			if (modelData.gltfModel.indexBuffer->getHandle() != VK_NULL_HANDLE)
+			{
+				vkCmdBindIndexBuffer(commandBuffer, modelData.gltfModel.indexBuffer->getHandle(), 0ull, VK_INDEX_TYPE_UINT32);
+			}
+			lastModelIndex = gltfInstances[instanceIndex].modelIndex;
+		}
+
+		const auto drawNode = [&](const auto &self, vulkr::gltf::Node *node) -> void
+		{
+			if (node->mesh)
+			{
+				const VkDescriptorSet nodeSet = node->mesh->uniformBuffer.descriptorSets[currentFrame];
+				vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &nodeSet, 0u, nullptr);
+
+				for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+				{
+					pushConstants.materialIndex = static_cast<int>(modelData.materialBufferOffset + primitive->material.index);
+					pushConstants.morphInfo = primitive->morphInfo;
+					vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
+
+					if (primitive->hasIndices)
+					{
+						vkCmdDrawIndexed(commandBuffer, primitive->indexCount, 1u, primitive->firstIndex, 0, instanceIndex);
+					}
+					else
+					{
+						vkCmdDraw(commandBuffer, primitive->vertexCount, 1u, primitive->firstVertex, instanceIndex);
+					}
+				}
+			}
+
+			for (vulkr::gltf::Node *child : node->children)
+			{
+				self(self, child);
+			}
+		};
+
+		for (vulkr::gltf::Node *node : modelData.gltfModel.nodes)
+		{
+			drawNode(drawNode, node);
+		}
+	}
+}
+
+void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
+{
+	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
+
+	ShadowPushConstants pushConstants{};
+	pushConstants.viewProj = viewProj;
+	pushConstants.materialIndex = -1;
+
+	uint64_t lastObjIndex{ std::numeric_limits<uint64_t>::max() };
+	for (uint32_t instanceIndex = 0u; instanceIndex < objInstances.size(); ++instanceIndex)
+	{
+		const ObjModelRenderingData &modelData = objModelRenderingDataList[objInstances[instanceIndex].objIndex];
+		if (instanceIndex == 0u || objInstances[instanceIndex].objIndex != lastObjIndex)
+		{
+			const VkBuffer vertexBuffer = modelData.vertexBuffer->getHandle();
+			const VkDeviceSize offset = 0ull;
+			vkCmdBindVertexBuffers(commandBuffer, 0u, 1u, &vertexBuffer, &offset);
+			vkCmdBindIndexBuffer(commandBuffer, modelData.indexBuffer->getHandle(), 0ull, VK_INDEX_TYPE_UINT32);
+			lastObjIndex = objInstances[instanceIndex].objIndex;
+		}
+
+		vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
+		vkCmdDrawIndexed(commandBuffer, to_u32(modelData.indicesCount), 1u, 0u, 0, instanceIndex);
+	}
+}
+
+void MainApp::renderShadowMaps()
+{
+	VkCommandBuffer commandBuffer = frameData.commandBuffers[currentFrame][0]->getHandle();
+	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };
+	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
+	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
+
+	bool hasDirectionalLight = false;
+	for (const LightData &light : sceneLights)
+	{
+		if (light.type == 1)
+		{
+			hasDirectionalLight = true;
+			break;
+		}
+	}
+
+	debugUtilBeginLabel(commandBuffer, "Shadow maps");
+	const auto beginShadowPass = [&](Framebuffer &framebuffer, VkExtent2D extent)
+	{
+		// Each depth-only pass reuses the same vertex/index buffers. Render-pass dependencies only order
+		// attachment accesses, so make the previous pass's vertex/index reads visible before the next pass
+		// starts writing its depth attachment.
+		frameData.commandBuffers[currentFrame][0]->memoryBarrier(
+			VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*shadowRenderPass.renderPass, framebuffer, extent, clearValues, VK_SUBPASS_CONTENTS_INLINE);
+	};
+
+	if (hasDirectionalLight)
+	{
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			beginShadowPass(*csmShadowFramebuffers[currentFrame][cascade], csmExtent);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltf, shadowData.directionalViewProj[cascade]);
+			drawObjShadowCasters(commandBuffer, pipelines.shadowObj, shadowData.directionalViewProj[cascade]);
+			frameData.commandBuffers[currentFrame][0]->endRenderPass();
+		}
+	}
+
+	for (const LightData &light : sceneLights)
+	{
+		const int shadowSlot = light.shadowInfo.x;
+		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		{
+			continue;
+		}
+
+		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
+		{
+			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
+			beginShadowPass(*pointShadowFramebuffers[currentFrame][shadowIndex], pointExtent);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex]);
+			drawObjShadowCasters(commandBuffer, pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex]);
+			frameData.commandBuffers[currentFrame][0]->endRenderPass();
+		}
+	}
+
+	// Publish all depth writes before the forward/deferred fragment shaders sample the maps.
+	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
+		VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_SHADER_READ_BIT);
 	debugUtilEndLabel(commandBuffer);
 }
 
@@ -1881,6 +2222,138 @@ void MainApp::createDeferredShadingRenderPass()
 	setDebugUtilsObjectName(device->getHandle(), deferredShadingRenderPass.renderPass->getHandle(), "deferredShadingRenderPass");
 }
 
+void MainApp::createShadowRenderPass()
+{
+	const VkFormat depthFormat = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
+
+	Attachment depthAttachment{};
+	depthAttachment.format = depthFormat;
+	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // The maps are sampled after the pass
+	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	std::vector<Attachment> attachments;
+	addAttachment(attachments, shadowRenderPass.depthStencilAttachments, depthAttachment, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+	shadowRenderPass.subpasses.emplace_back(
+		shadowRenderPass.inputAttachments,
+		shadowRenderPass.colorAttachments,
+		shadowRenderPass.resolveAttachments,
+		shadowRenderPass.depthStencilAttachments,
+		shadowRenderPass.preserveAttachments,
+		VK_PIPELINE_BIND_POINT_GRAPHICS
+	);
+
+	VkSubpassDependency2 incomingDependency{ VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2 };
+	incomingDependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+	incomingDependency.dstSubpass = 0u;
+	incomingDependency.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	incomingDependency.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+	incomingDependency.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	incomingDependency.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	incomingDependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	VkSubpassDependency2 outgoingDependency{ VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2 };
+	outgoingDependency.srcSubpass = 0u;
+	outgoingDependency.dstSubpass = VK_SUBPASS_EXTERNAL;
+	outgoingDependency.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+	outgoingDependency.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	outgoingDependency.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	outgoingDependency.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+	outgoingDependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	const std::vector<VkSubpassDependency2> dependencies{ incomingDependency, outgoingDependency };
+	shadowRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, shadowRenderPass.subpasses, dependencies);
+	setDebugUtilsObjectName(device->getHandle(), shadowRenderPass.renderPass->getHandle(), "shadowRenderPass");
+}
+
+void MainApp::createShadowResources()
+{
+	VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+	samplerInfo.magFilter = VK_FILTER_NEAREST;
+	samplerInfo.minFilter = VK_FILTER_NEAREST;
+	samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+	samplerInfo.mipLodBias = 0.0f;
+	samplerInfo.anisotropyEnable = VK_FALSE;
+	samplerInfo.maxAnisotropy = 1.0f;
+	samplerInfo.compareEnable = VK_TRUE;
+	samplerInfo.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	samplerInfo.minLod = 0.0f;
+	samplerInfo.maxLod = 0.0f;
+	samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+	samplerInfo.unnormalizedCoordinates = VK_FALSE;
+	shadowSampler = std::make_unique<Sampler>(*device, samplerInfo);
+
+	const VkFormat depthFormat = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
+	const VkImageUsageFlags usageFlags = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ shadowCascadeSize, shadowCascadeSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
+			csmShadowViews[frame][cascade] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+			setDebugUtilsObjectName(device->getHandle(), csmShadowViews[frame][cascade]->getHandle(), "csmShadowView #" + std::to_string(frame) + "-" + std::to_string(cascade));
+		}
+
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
+			pointShadowViews[frame][face] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+			setDebugUtilsObjectName(device->getHandle(), pointShadowViews[frame][face]->getHandle(), "pointShadowView #" + std::to_string(frame) + "-" + std::to_string(face));
+		}
+	}
+
+	// Every shadow view is referenced by a descriptor whether or not the corresponding light slot is active.
+	// Put all of them in the sampled layout once so an unused point-light face is never sampled from UNDEFINED.
+	std::vector<VkImageMemoryBarrier2> barriers;
+	barriers.reserve(maxFramesInFlight * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount));
+	const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u };
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			barriers.push_back(imageMemoryBarrier(csmShadowViews[frame][cascade]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+		}
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			barriers.push_back(imageMemoryBarrier(pointShadowViews[frame][face]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+		}
+	}
+
+	auto &setupCommandBuffer = *frameData.commandBuffers[0][3];
+	setupCommandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+	setupCommandBuffer.imageBarriers(barriers);
+	setupCommandBuffer.end();
+	setupCommandBuffer.submitAndWait(*m_graphicsQueue);
+}
+
+void MainApp::createShadowFramebuffers()
+{
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			std::vector<VkImageView> attachments{ csmShadowViews[frame][cascade]->getHandle() };
+			csmShadowFramebuffers[frame][cascade] = std::make_unique<Framebuffer>(*device, VkExtent2D{ shadowCascadeSize, shadowCascadeSize }, *shadowRenderPass.renderPass, std::move(attachments));
+			setDebugUtilsObjectName(device->getHandle(), csmShadowFramebuffers[frame][cascade]->getHandle(), "csmShadowFramebuffer #" + std::to_string(frame) + "-" + std::to_string(cascade));
+		}
+
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			std::vector<VkImageView> attachments{ pointShadowViews[frame][face]->getHandle() };
+			pointShadowFramebuffers[frame][face] = std::make_unique<Framebuffer>(*device, VkExtent2D{ pointShadowMapSize, pointShadowMapSize }, *shadowRenderPass.renderPass, std::move(attachments));
+			setDebugUtilsObjectName(device->getHandle(), pointShadowFramebuffers[frame][face]->getHandle(), "pointShadowFramebuffer #" + std::to_string(frame) + "-" + std::to_string(face));
+		}
+	}
+}
 
 void MainApp::createDescriptorSetLayouts()
 {
@@ -1898,7 +2371,28 @@ void MainApp::createDescriptorSetLayouts()
 	lightBufferLayoutBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR; // TODO not being used in vertex bit
 	lightBufferLayoutBinding.pImmutableSamplers = nullptr; // Optional
 
-	std::vector<VkDescriptorSetLayoutBinding> globalDescriptorSetLayoutBindings{ cameraBufferLayoutBinding, lightBufferLayoutBinding };
+	VkDescriptorSetLayoutBinding shadowDataLayoutBinding{};
+	shadowDataLayoutBinding.binding = 2u;
+	shadowDataLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	shadowDataLayoutBinding.descriptorCount = 1u;
+	shadowDataLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shadowDataLayoutBinding.pImmutableSamplers = nullptr;
+
+	VkDescriptorSetLayoutBinding csmShadowMapsLayoutBinding{};
+	csmShadowMapsLayoutBinding.binding = 3u;
+	csmShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	csmShadowMapsLayoutBinding.descriptorCount = shadowCascadeCount;
+	csmShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	csmShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
+
+	VkDescriptorSetLayoutBinding pointShadowMapsLayoutBinding{};
+	pointShadowMapsLayoutBinding.binding = 4u;
+	pointShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	pointShadowMapsLayoutBinding.descriptorCount = maxPointShadowLights * pointShadowFaceCount;
+	pointShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	pointShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
+
+	std::vector<VkDescriptorSetLayoutBinding> globalDescriptorSetLayoutBindings{ cameraBufferLayoutBinding, lightBufferLayoutBinding, shadowDataLayoutBinding, csmShadowMapsLayoutBinding, pointShadowMapsLayoutBinding };
 	globalDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, globalDescriptorSetLayoutBindings);
 
 	// Object descriptor set layout
@@ -2371,6 +2865,79 @@ void MainApp::createPostProcessingPipeline()
 		createDepthStencilState(false),
 		createColorBlendState(1u));
 }
+
+void MainApp::createShadowPipelines()
+{
+	const auto createShadowPipeline = [&](const char *vertexShaderPath, const char *fragmentShaderPath, bool gltf, VkExtent2D extent) -> PipelineData
+	{
+		std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>(vertexShaderPath);
+		std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>(fragmentShaderPath);
+		VkSpecializationInfo vertexSpecializationInfo{};
+		VkSpecializationInfo fragmentSpecializationInfo{};
+
+		uint32_t totalMaterialCount = to_u32(allGltfMaterials.size());
+		VkSpecializationMapEntry fragmentEntry{ 0u, 0u, sizeof(uint32_t) };
+		if (gltf)
+		{
+			fragmentSpecializationInfo.mapEntryCount = 1u;
+			fragmentSpecializationInfo.pMapEntries = &fragmentEntry;
+			fragmentSpecializationInfo.dataSize = sizeof(uint32_t);
+			fragmentSpecializationInfo.pData = &totalMaterialCount;
+		}
+
+		std::vector<ShaderModule> shaderModules;
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
+
+		std::vector<VkDescriptorSetLayout> descriptorSetLayouts;
+		if (gltf)
+		{
+			descriptorSetLayouts =
+			{
+				objectDescriptorSetLayout->getHandle(),
+				gltfNodeDescriptorSetLayout->getHandle(),
+				allGltfMaterialSamplersDescriptorSetLayout->getHandle(),
+				gltfMaterialDescriptorSetLayout->getHandle()
+			};
+		}
+		else
+		{
+			descriptorSetLayouts = { objectDescriptorSetLayout->getHandle() };
+		}
+
+		const std::vector<VkPushConstantRange> pushConstantRanges{
+			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ShadowPushConstants) }
+		};
+
+		RasterizationState rasterizationState = createRasterizationState(VK_CULL_MODE_NONE);
+		rasterizationState.depthBiasEnable = VK_TRUE;
+		rasterizationState.depthBiasConstantFactor = 1.25f;
+		rasterizationState.depthBiasSlopeFactor = 1.75f;
+
+		DepthStencilState depthStencilState = createDepthStencilState(true);
+		depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
+
+		return createGraphicsPipeline(
+			*device,
+			*shadowRenderPass.renderPass,
+			shaderModules,
+			descriptorSetLayouts,
+			pushConstantRanges,
+			gltf ? createGltfVertexInputState() : createObjShadowVertexInputState(),
+			createViewportState(extent),
+			rasterizationState,
+			depthStencilState,
+			createColorBlendState(0u));
+	};
+
+	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };
+	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
+	pipelines.shadowGltf = createShadowPipeline("shadows/gltf_shadow.vert.spv", "shadows/gltf_shadow.frag.spv", true, csmExtent);
+	pipelines.shadowGltfPoint = createShadowPipeline("shadows/gltf_shadow.vert.spv", "shadows/gltf_shadow.frag.spv", true, pointExtent);
+	pipelines.shadowObj = createShadowPipeline("shadows/obj_shadow.vert.spv", "shadows/obj_shadow.frag.spv", false, csmExtent);
+	pipelines.shadowObjPoint = createShadowPipeline("shadows/obj_shadow.vert.spv", "shadows/obj_shadow.frag.spv", false, pointExtent);
+}
+
 void MainApp::createParticleCalculateComputePipeline()
 {
 	std::shared_ptr<ShaderSource> computeShader = std::make_shared<ShaderSource>("particle_system/particleCalculate.comp.spv");
@@ -2754,6 +3321,9 @@ void MainApp::createUniformBuffers()
 
 		lightBuffers[frame] = Buffer::createHostVisible(*device, sizeof(LightData) * maxLightCount, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 		setDebugUtilsObjectName(device->getHandle(), lightBuffers[frame]->getHandle(), "lightBuffer #" + std::to_string(frame));
+
+		shadowDataBuffers[frame] = Buffer::createHostVisible(*device, sizeof(ShadowData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+		setDebugUtilsObjectName(device->getHandle(), shadowDataBuffers[frame]->getHandle(), "shadowDataBuffer #" + std::to_string(frame));
 	}
 	for (uint32_t historyIndex = 0u; historyIndex < taaFrameCount; ++historyIndex)
 	{
@@ -2879,9 +3449,9 @@ void MainApp::createDescriptorPool()
 	// maxSets counts descriptor sets, not descriptors. Deriving it from the descriptor counts over-allocates and
 	// hides a missing binding; enumerate the sets instead.
 	const uint32_t setCount{ 4u * maxFramesInFlight + postProcessSetCount + taaFrameCount + 3u + modelCount + gltfMaterialCount + maxFramesInFlight * gltfMeshNodeCount };
-	const uint32_t uniformBufferCount{ 2u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
+	const uint32_t uniformBufferCount{ 3u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
 	const uint32_t storageBufferCount{ 4u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
-	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount };
+	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount + maxFramesInFlight * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformBufferCount },
@@ -2918,10 +3488,26 @@ void MainApp::createDescriptorSets()
 
 		const VkDescriptorBufferInfo cameraBufferInfo{ cameraBuffers[frame]->getHandle(), 0u, sizeof(CameraData) };
 		const VkDescriptorBufferInfo lightBufferInfo{ lightBuffers[frame]->getHandle(), 0u, sizeof(LightData) * maxLightCount };
+		const VkDescriptorBufferInfo shadowDataBufferInfo{ shadowDataBuffers[frame]->getHandle(), 0u, sizeof(ShadowData) };
+
+		std::array<VkDescriptorImageInfo, shadowCascadeCount> csmShadowImageInfos;
+		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		{
+			csmShadowImageInfos[cascade] = { shadowSampler->getHandle(), csmShadowViews[frame][cascade]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		}
+		std::array<VkDescriptorImageInfo, maxPointShadowLights * pointShadowFaceCount> pointShadowImageInfos;
+		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		{
+			pointShadowImageInfos[face] = { shadowSampler->getHandle(), pointShadowViews[frame][face]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		}
+
 		globalDescriptorSets[frame]->update(
 		{
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cameraBufferInfo),
-			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightBufferInfo)
+			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightBufferInfo),
+			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, shadowDataBufferInfo),
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, csmShadowImageInfos[0], 0u, shadowCascadeCount),
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount)
 		});
 
 		// Object Instance Descriptor Set
@@ -3487,8 +4073,30 @@ void MainApp::createSceneLights()
 	l2.position = glm::vec3(11.5f, 3.5f, 1.5f);
 	l2.color = glm::vec3(1.0f, 0.2f, 0.0f);
 	l2.rotation = glm::vec2(160.0f, 40.0f);
+	// A second point light exercises the point-shadow array instead of the single-map path.
+	LightData l3;
+	l3.position = glm::vec3(-6.0f, 3.0f, 4.0f);
+	l3.color = glm::vec3(0.2f, 0.5f, 1.0f);
+	l3.intensity = 30.0f;
 	sceneLights.emplace_back(std::move(l1));
 	sceneLights.emplace_back(std::move(l2));
+	sceneLights.emplace_back(std::move(l3));
+
+	// Directional light uses the CSM maps; point lights are assigned consecutive cube-map slots. Anything beyond
+	// the supported array stays unshadowed instead of wrapping onto another light's maps.
+	int32_t nextPointShadowSlot = 0;
+	for (LightData &light : sceneLights)
+	{
+		if (light.type == 0)
+		{
+			light.shadowInfo.x = nextPointShadowSlot < static_cast<int32_t>(maxPointShadowLights) ? nextPointShadowSlot : -1;
+			++nextPointShadowSlot;
+		}
+		else
+		{
+			light.shadowInfo.x = -1;
+		}
+	}
 
 	if (sceneLights.size() > maxLightCount)
 	{

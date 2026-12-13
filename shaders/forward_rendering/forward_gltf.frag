@@ -11,12 +11,14 @@
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
 
 #include "../gpu_types.glsl"
 #include "../pbr.glsl"
 #include "../color.glsl"
 #include "../lighting.glsl"
 #include "../normal_mapping.glsl"
+#include "../shadow_sampling.glsl"
 
 layout(constant_id = 0) const uint maxLightCount = 100;
 
@@ -203,6 +205,7 @@ void main()
 	float G = 0.0;
 	float D = 0.0;
 
+	const float viewDepth = -(currentFrameCameraBuffer.view * vec4(inWorldPos, 1.0)).z;
 	for (int lightIndex = 0; lightIndex < pushConstants.lightCount; ++lightIndex)
 	{
 		float lightDistance;
@@ -237,7 +240,8 @@ void main()
 
 		diffuseContrib = (1.0 - F) * pbrDiffuse(pbrInputs);
 		specContrib = F * G * D / (4.0 * NdotL * NdotV);
-		color += NdotL * lightIntensity * lightBuffer.lights[lightIndex].color * (diffuseContrib + specContrib);
+		const float lightShadowFactor = shadowFactor(lightBuffer.lights[lightIndex], inWorldPos, n, viewDepth);
+		color += NdotL * lightIntensity * lightShadowFactor * lightBuffer.lights[lightIndex].color * (diffuseContrib + specContrib);
 	}
 
 	if (material.occlusionTextureSet > -1)

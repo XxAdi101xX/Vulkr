@@ -8,6 +8,7 @@
 #include "../color.glsl"
 #include "../lighting.glsl"
 #include "../normal_mapping.glsl"
+#include "../shadow_sampling.glsl"
 
 layout(constant_id = 0) const uint maxLightCount = 100;
 layout(constant_id = 1) const uint totalMaterialCount = 10000;
@@ -222,6 +223,7 @@ void main()
 	float G = 0.0;
 	float D = 0.0;
 
+	const float viewDepth = -(currentFrameCameraBuffer.view * vec4(sampledPosition, 1.0)).z;
 	for (int lightIndex = 0; lightIndex < pushConstants.lightCount; ++lightIndex)
 	{
 		float lightDistance;
@@ -256,7 +258,8 @@ void main()
 
 		diffuseContrib = (1.0 - F) * pbrDiffuse(pbrInputs);
 		specContrib = F * G * D / (4.0 * NdotL * NdotV);
-		color += NdotL * lightIntensity * lightBuffer.lights[lightIndex].color * (diffuseContrib + specContrib);
+		const float lightShadowFactor = shadowFactor(lightBuffer.lights[lightIndex], sampledPosition, n, viewDepth);
+		color += NdotL * lightIntensity * lightShadowFactor * lightBuffer.lights[lightIndex].color * (diffuseContrib + specContrib);
 	}
 
 	if (material.occlusionTextureSet > -1)

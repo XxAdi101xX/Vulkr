@@ -11,6 +11,12 @@
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/deferredShading.vert -o spv/deferred_rendering/deferredShading.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 deferred_rendering/deferredShading.frag -o spv/deferred_rendering/deferredShading.frag.spv -g
 
+if not exist spv\shadows mkdir spv\shadows
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/gltf_shadow.vert -o spv/shadows/gltf_shadow.vert.spv -g
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/gltf_shadow.frag -o spv/shadows/gltf_shadow.frag.spv -g
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/obj_shadow.vert -o spv/shadows/obj_shadow.vert.spv -g
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/obj_shadow.frag -o spv/shadows/obj_shadow.frag.spv -g
+
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 post_processing/postProcess.vert -o spv/post_processing/postProcess.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 post_processing/postProcess.frag -o spv/post_processing/postProcess.frag.spv -g
 

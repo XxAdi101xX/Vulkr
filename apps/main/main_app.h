@@ -97,6 +97,13 @@ constexpr uint32_t taaMaxHistoryFrames{ 15u }; // Frames the history accumulates
 constexpr uint32_t maxObjInstanceCount{ 1000u };
 constexpr uint32_t maxGltfInstanceCount{ 1000u };
 constexpr uint32_t maxLightCount{ 100u };
+// Shadow maps are duplicated per frame so that a frame in flight never renders into a map the previous frame
+// is still sampling.
+constexpr uint32_t shadowCascadeCount{ 4u };
+constexpr uint32_t shadowCascadeSize{ 2048u };
+constexpr uint32_t maxPointShadowLights{ 4u };
+constexpr uint32_t pointShadowFaceCount{ 6u };
+constexpr uint32_t pointShadowMapSize{ 256u };
 
 #ifdef VULKR_DEBUG
 constexpr uint32_t particlesPerAttractor{ 64u };
@@ -139,8 +146,33 @@ struct LightData
 	int type{ 0 }; // 0: point, 1: directional (infinite)
 	glm::vec2 rotation{ 75.0f, 40.0f }; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation
 	glm::vec2 blank{ 0.0, 0.0 }; // padding
+	// x = point-light shadow slot, or -1 when this light has no shadow map. The remaining channels are reserved
+	// for PCSS light-size/softness parameters so the layout does not have to change again.
+	glm::ivec4 shadowInfo{ -1, 0, 0, 0 };
 	// TODO: to support area lights, look into vector irradiance (Real time rendering page 379) where you can integrate over the various light vectors that an area light emits and convert it into a directional light source  without introducing any errors
 };
+static_assert(sizeof(LightData) == 64u, "LightData must remain std140-compatible with shaders/gpu_types.glsl");
+
+// Matches ShadowData in shaders/shadow_sampling.glsl (std140).
+struct ShadowData
+{
+	alignas(16) glm::mat4 directionalViewProj[shadowCascadeCount];
+	alignas(16) glm::mat4 pointViewProj[maxPointShadowLights * pointShadowFaceCount];
+	alignas(16) glm::vec4 cascadeSplits; // Far view depth of each cascade
+	alignas(16) glm::vec4 cascadeParams; // x depth bias, y normal bias, z texel size, w PCSS light size
+	alignas(16) glm::vec4 pointLightPosition[maxPointShadowLights]; // xyz position, w PCSS light size
+	alignas(16) glm::vec4 pointLightParams[maxPointShadowLights]; // x near, y far, z depth bias, w texel size
+};
+
+struct ShadowPushConstants
+{
+	alignas(16) glm::mat4 viewProj;
+	alignas(16) glm::uvec4 morphInfo;
+	int materialIndex;
+	int padding[3];
+};
+static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) * sizeof(glm::mat4) + (2u + 2u * maxPointShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
+static_assert(sizeof(ShadowPushConstants) == 96u, "ShadowPushConstants must match the shadow shaders");
 
 struct ObjInstance
 {
@@ -460,6 +492,8 @@ private:
 	// Deferred rendering render passes
 	RenderPassData mrtGeometryBufferRenderPass;
 	RenderPassData deferredShadingRenderPass;
+	// Directional CSM and point-light cube faces are rendered depth-only into this pass
+	RenderPassData shadowRenderPass;
 	// Post processing render pass (TAA resolve)
 	RenderPassData postRenderPass;
 	// UI composite render pass (ImGui is kept out of the TAA history)
@@ -482,6 +516,7 @@ private:
 	std::unique_ptr<Sampler> textureSampler{ nullptr };
 	std::unique_ptr<Sampler> gBufferSampler{ nullptr };
 	std::unique_ptr<Sampler> taaSampler{ nullptr }; // Linear filtering, clamped to edge; used to reproject the TAA history
+	std::unique_ptr<Sampler> shadowSampler{ nullptr }; // Comparison sampler for the CSM and point-light depth maps
 
 	std::unique_ptr<SemaphorePool> semaphorePool;
 	std::unique_ptr<FencePool> fencePool;
@@ -521,6 +556,7 @@ private:
 	// Per-frame buffers (indexed by currentFrame)
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> lightBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> cameraBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> shadowDataBuffers;
 	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameCameraBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> objInstanceBuffers;
 	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameObjInstanceBuffers;
@@ -543,6 +579,12 @@ private:
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> color0ImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> materialIndexImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> depthImageViews;
+	// Shadow maps: four directional cascades and six faces for every point-light slot, per frame
+	std::array<std::array<std::unique_ptr<ImageView>, shadowCascadeCount>, maxFramesInFlight> csmShadowViews;
+	std::array<std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowViews;
+	std::array<std::array<std::unique_ptr<Framebuffer>, shadowCascadeCount>, maxFramesInFlight> csmShadowFramebuffers;
+	std::array<std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowFramebuffers;
+	ShadowData shadowData{};
 
 	// Per-frame descriptor sets; post-processing and TAA sets use their own rings
 	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> globalDescriptorSets;
@@ -600,6 +642,10 @@ private:
 		PipelineData mrtGeometryBufferAlphaTest;
 		PipelineData mrtGeometryBufferAlphaTestDoubleSided;
 		PipelineData deferredShading;
+		PipelineData shadowGltf;
+		PipelineData shadowGltfPoint;
+		PipelineData shadowObj;
+		PipelineData shadowObjPoint;
 	} pipelines;
 
 	std::vector<GltfModelRenderingData> gltfModelRenderingDataList;
@@ -668,6 +714,14 @@ private:
 	void createMaterialIndicesBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader);
 	void createUniformBuffers();
 	void createSSBOs();
+	void createShadowRenderPass();
+	void createShadowResources();
+	void createShadowFramebuffers();
+	void createShadowPipelines();
+	void updateShadowData();
+	void renderShadowMaps();
+	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
+	void drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
 	void prepareParticleData();
 	void createDescriptorPool();
 	void createDescriptorSets();
