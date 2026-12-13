@@ -78,6 +78,24 @@ std::unique_ptr<Buffer> Buffer::createDeviceLocal(
 	return buffer;
 }
 
+std::unique_ptr<Buffer> Buffer::createHostVisible(
+	Device &device,
+	VkDeviceSize size,
+	VkBufferUsageFlags usage,
+	VkDeviceSize minAlignment)
+{
+	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bufferInfo.size = std::max<VkDeviceSize>(size, 1ull);
+	bufferInfo.usage = usage;
+	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VmaAllocationCreateInfo memoryInfo{};
+	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+	memoryInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+	return std::make_unique<Buffer>(device, bufferInfo, memoryInfo, minAlignment);
+}
+
 Buffer::Buffer(Device &device, VkBufferCreateInfo bufferInfo, VmaAllocationCreateInfo memoryInfo, VkDeviceSize minAlignment) :
 	device{ device },
 	size{ bufferInfo.size }
@@ -103,12 +121,14 @@ Buffer::Buffer(Buffer &&other) :
 	allocation{ other.allocation },
 	allocationInfo{ other.allocationInfo },
 	size{ other.size },
+	persistent{ other.persistent },
 	mappedData{ other.mappedData },
 	mapped{ other.mapped }
 {
 	other.handle = VK_NULL_HANDLE;
 	other.allocation = VK_NULL_HANDLE;
 	other.allocationInfo = {};
+	other.persistent = false;
 	other.mappedData = nullptr;
 	other.mapped = false;
 }
@@ -158,6 +178,11 @@ VkDeviceSize Buffer::getSize() const
 
 void *Buffer::map()
 {
+	if (persistent)
+	{
+		return mappedData;
+	}
+
 	if (!mapped)
 	{
 		VK_CHECK(vmaMapMemory(device.getMemoryAllocator(), allocation, reinterpret_cast<void **>(&mappedData)));
@@ -168,6 +193,12 @@ void *Buffer::map()
 
 void Buffer::unmap()
 {
+	if (persistent)
+	{
+		// VMA owns the mapping for persistently mapped allocations
+		return;
+	}
+
 	if (!mapped)
 	{
 		LOGEANDABORT("Trying to unmap memory on a buffer that's not mapped");
@@ -175,7 +206,6 @@ void Buffer::unmap()
 	vmaUnmapMemory(device.getMemoryAllocator(), allocation);
 	mappedData = nullptr;
 	mapped = false;
-
 }
 
 void Buffer::flush() const

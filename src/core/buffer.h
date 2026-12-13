@@ -50,6 +50,13 @@ public:
 		VkBufferUsageFlags usage,
 		VkDeviceSize minAlignment = 0);
 
+	/* Creates a CPU-to-GPU buffer that stays mapped for its lifetime; writes still need flush() */
+	static std::unique_ptr<Buffer> createHostVisible(
+		Device &device,
+		VkDeviceSize size,
+		VkBufferUsageFlags usage,
+		VkDeviceSize minAlignment = 0);
+
 	Buffer(Buffer &&other);
 
 	Buffer(const Buffer &) = delete;
