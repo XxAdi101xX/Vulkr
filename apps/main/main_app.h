@@ -67,27 +67,12 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
-// STB
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
-
-// ImGui
-#include <imgui.h>
-#include <backends/imgui_impl_glfw.h>
-#include <backends/imgui_impl_vulkan.h>
-
 // C++ Libraries
-#include <iostream>
-#include <chrono>
+#include <array>
 #include <algorithm>
-#include <random>
-#include <queue>
-#include <mutex>
-#include <condition_variable>
-
-// Required for imgui integration, might be able to remove this if there's an alternate integration with volk
-VkInstance g_instanceHandle;
-PFN_vkVoidFunction loadFunction(const char *function_name, void *user_data) { return vkGetInstanceProcAddr(g_instanceHandle, function_name); }
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace vulkr
 {
@@ -131,9 +116,7 @@ enum class RenderingTechnique
 	FORWARD,
 	RAY_TRACING,
 	DEFERRED
-} activeRenderingTechnique;
-
-bool temporalAntiAliasingEnabled{ false }; // Flag to enable temporal anti-aliasing
+};
 
 /* Structs shared across the GPU and CPU */
 struct CameraData
@@ -247,20 +230,20 @@ struct alignas(16) GltfMaterial
 struct RasterizationPushConstants
 {
 	int lightCount{ 0 };
-} rasterizationPushConstants;
+};
 
 struct RaytracingPushConstants
 {
 	int lightCount{ 0 };
 	int frameSinceViewChange{ -1 }; // TODO not used
-} raytracingPushConstants;
+};
 
 struct TaaPushConstants
 {
 	glm::vec2 jitter{ glm::vec2(0.0f) };
 	int frameSinceViewChange{ -1 };
 	int blank{ 0 }; // alignment
-} taaPushConstants;
+};
 
 struct PostProcessPushConstants
 {
@@ -269,13 +252,7 @@ struct PostProcessPushConstants
 	glm::vec2 previousJitter; // Jitter used to render the history image, in pixels (x right, y down)
 	float historyWeight{ 0.0f }; // Weight of the history sample; 0 disables temporal accumulation
 	float brightness{ 1.0f }; // Global exposure applied by the post-process resolve
-} postProcessPushConstants;
-
-struct ComputePushConstants
-{
-	int indexCount;
-	float time;
-} computePushConstants;
+};
 
 struct ComputeParticlesPushConstants
 {
@@ -283,7 +260,7 @@ struct ComputeParticlesPushConstants
 	int particleCount{ 0 };
 	float deltaTime{ 0.0f };
 	int blank{ 0 }; // alignment
-} computeParticlesPushConstants;
+};
 
 struct GltfPushConstants
 {
@@ -293,7 +270,7 @@ struct GltfPushConstants
 	int blank{ 0 }; // Alignment; std430 places the following vec2 at offset 24
 	glm::vec2 jitter{ glm::vec2(0.0f) }; // Sub-pixel jitter in normalized device coordinates
 	glm::uvec4 morphInfo{ 0u }; // x = morph target base, y = vertex stride, z = first vertex, w = target count
-} gltfPushConstants;
+};
 
 struct MrtGeometryBufferPushConstants
 {
@@ -303,20 +280,20 @@ struct MrtGeometryBufferPushConstants
 	float alphaMaskCutoff{ 0.0f };
 	int alphaMask{ 0 };
 	float baseColorAlpha{ 1.0f };
-} mrtGeometryBufferPushConstants;
+};
 
 // OBJ geometry is drawn with its own MRT pipeline, so it only needs the start of the model's block in the
 // combined material buffer; the per-triangle material comes from the instance's material-index buffer address.
 struct MrtGeometryBufferObjPushConstants
 {
 	int materialOffset{ 0 };
-} mrtGeometryBufferObjPushConstants;
+};
 
 struct DeferredShadingPushConstants
 {
 	glm::vec3 cameraPos;
 	int lightCount{ 0 };
-} deferredShadingPushConstants;
+};
 
 /* CPU only structs */
 
@@ -453,7 +430,6 @@ private:
 	Queue *m_presentQueue{ VK_NULL_HANDLE };
 	Queue *m_transferQueue{ VK_NULL_HANDLE }; // TODO: currently unused in code
 	uint32_t m_workGroupSize;
-	uint32_t m_shadedMemorySize;
 
 	std::unique_ptr<Swapchain> swapchain{ nullptr };
 
@@ -466,6 +442,9 @@ private:
 		std::vector<VkAttachmentReference2> resolveAttachments;
 		std::vector<VkAttachmentReference2> depthStencilAttachments;
 		std::vector<uint32_t> preserveAttachments;
+
+		/* Releases the render pass and clears the attachment references it was built from */
+		void reset();
 	};
 
 	// Forward rendering main render pass
@@ -521,7 +500,6 @@ private:
 		// One semaphore per swapchain image: a binary semaphore that was signalled for a presentation cannot be
 		// signalled again until that presentation has finished, which is only guaranteed once the image is re-acquired
 		std::vector<VkSemaphore> outputImageCopyFinishedSemaphores;
-		std::array<VkSemaphore, maxFramesInFlight> computeParticlesFinishedSemaphores;
 		std::array<VkFence, maxFramesInFlight> inFlightFences;
 
 		std::array<std::unique_ptr<CommandPool>, maxFramesInFlight> commandPools;
@@ -575,12 +553,18 @@ private:
 
 	size_t currentFrame{ 0 };
 
-	// TODO: Currently unused; used when MULTI_THREAD is defined
-	std::mutex bufferMutex;
-	std::mutex commandPoolMutex;
-	std::condition_variable commandPoolCv;
-	std::vector<std::unique_ptr<CommandPool>> initCommandPools;
-	std::queue<uint8_t> initCommandPoolIds;
+	RenderingTechnique activeRenderingTechnique{ RenderingTechnique::FORWARD };
+	bool temporalAntiAliasingEnabled{ false };
+
+	RasterizationPushConstants rasterizationPushConstants;
+	RaytracingPushConstants raytracingPushConstants;
+	TaaPushConstants taaPushConstants;
+	PostProcessPushConstants postProcessPushConstants;
+	ComputeParticlesPushConstants computeParticlesPushConstants;
+	GltfPushConstants gltfPushConstants;
+	MrtGeometryBufferPushConstants mrtGeometryBufferPushConstants;
+	MrtGeometryBufferObjPushConstants mrtGeometryBufferObjPushConstants;
+	DeferredShadingPushConstants deferredShadingPushConstants;
 
 	struct Pipelines
 	{
@@ -588,7 +572,6 @@ private:
 		PipelineData pbrDoubleSided;
 		PipelineData offscreen;
 		PipelineData postProcess;
-		PipelineData computeModelAnimation;
 		PipelineData computeParticleCalculate;
 		PipelineData computeParticleIntegrate;
 		PipelineData rayTracing;
@@ -607,9 +590,6 @@ private:
 	std::vector<GltfInstance> gltfInstances;
 	std::vector<LightData> sceneLights;
 
-	uint32_t animationIndex = 0;
-	float animationTimer = 0.0f;
-
 	bool haveLightsUpdated{ false };
 
 	VkDeviceSize particleBufferSize{ 0 };
@@ -625,7 +605,6 @@ private:
 
 	void drawImGuiInterface();
 	void animateWusonInstances();
-	void animateWithCompute();
 	void computeParticles();
 	void renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter, bool doubleSided);
 	void dataUpdatePerFrame();
@@ -652,20 +631,17 @@ private:
 	void createMrtGeometryBufferPipeline();
 	void createDeferredShadingPipeline();
 	void createPostProcessingPipeline();
-	void createModelAnimationComputePipeline();
 	void createParticleCalculateComputePipeline();
 	void createParticleIntegrateComputePipeline();
 	void createFramebuffers();
 	void createCommandPools();
 	void createCommandBuffers();
-	void copyBufferToImage(const Buffer &srcBuffer, const Image &dstImage, uint32_t width, uint32_t height);
 	void createDepthResources();
 	std::unique_ptr<Image> createTextureImage(const std::string &filename); // Reads a texture file and populate the texture image with the contents
 	void createTextureSampler();
 	void createGBufferSampler();
 	void createTaaSampler();
 	void loadTextureImages(const std::vector<std::string> &textureFiles);
-	void copyBufferToBuffer(const Buffer &srcBuffer, const Buffer &dstBuffer, VkDeviceSize size);
 	void createVertexBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader);
 	void createIndexBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader);
 	void createMaterialBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader);
@@ -694,10 +670,6 @@ private:
 	void initializeImGui();
 	void resetFrameSinceViewChange();
 	void initializeBufferData();
-
-	// TODO: These methods to allow command pool access for multiple threads are not in use at the moment and will need to be used when expanding multi threading capabilities
-	uint8_t getInitCommandPoolId();
-	void returnInitCommandPool(uint8_t commandPoolId);
 
 	// Raytracing member variables
 	std::vector<BlasEntry> m_blas; // Vector containing all the BLASes built in buildBlas (and referenced by the TLAS); OBJ BLASes first, then glTF node-mesh BLASes
@@ -757,7 +729,7 @@ private:
 	BlasInput gltfNodeToVkGeometryKHR(uint32_t gltfModelIndex, vulkr::gltf::Node *node, VkDeviceAddress vertexAddress);
 	bool gltfNodeNeedsDeformation(const vulkr::gltf::Node *node) const;
 	void updateGltfRtDeformation();
-	void recordGltfBlasRefits(VkCommandBuffer commandBuffer);
+	void recordGltfBlasRefits(CommandBuffer &commandBuffer);
 	std::unique_ptr<AccelerationStructure> createAccelerationStructure(VkAccelerationStructureCreateInfoKHR &accelerationStructureInfo);
 
 	// Raytracing core subroutines

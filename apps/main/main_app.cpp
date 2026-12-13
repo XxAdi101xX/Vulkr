@@ -20,13 +20,164 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
 #include "main_app.h"
 #include "platform/platform.h"
 
+#include <chrono>
 #include <cmath>
-#include <thread>
+#include <fstream>
+#include <random>
+#include <set>
+#include <sstream>
 
- // TODO move this into raytracing helpers file when it's created
+#include <imgui.h>
+#include <backends/imgui_impl_glfw.h>
+#include <backends/imgui_impl_vulkan.h>
+
+namespace
+{
+VkInstance g_instanceHandle{ VK_NULL_HANDLE };
+
+PFN_vkVoidFunction loadFunction(const char *function_name, void *user_data)
+{
+	return vkGetInstanceProcAddr(g_instanceHandle, function_name);
+}
+
+VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, VkPipelineStageFlags2 stageMask)
+{
+	VkSemaphoreSubmitInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
+	info.pNext = nullptr;
+	info.semaphore = semaphore;
+	info.value = 0u; // ignored for binary semaphores
+	info.stageMask = stageMask;
+	info.deviceIndex = 0u;
+	return info;
+}
+
+VkCommandBufferSubmitInfo commandBufferSubmitInfo(VkCommandBuffer commandBuffer)
+{
+	VkCommandBufferSubmitInfo info{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+	info.pNext = nullptr;
+	info.commandBuffer = commandBuffer;
+	info.deviceMask = 0u;
+	return info;
+}
+
+VkSubmitInfo2 submitInfo(const VkSemaphoreSubmitInfo &wait, const VkCommandBufferSubmitInfo &commandBuffer, const VkSemaphoreSubmitInfo &signal)
+{
+	VkSubmitInfo2 info{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+	info.pNext = nullptr;
+	info.flags = 0u;
+	info.waitSemaphoreInfoCount = 1u;
+	info.pWaitSemaphoreInfos = &wait;
+	info.commandBufferInfoCount = 1u;
+	info.pCommandBufferInfos = &commandBuffer;
+	info.signalSemaphoreInfoCount = 1u;
+	info.pSignalSemaphoreInfos = &signal;
+	return info;
+}
+
+VkImageSubresourceRange colorSubresourceRange()
+{
+	VkImageSubresourceRange range{};
+	range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	range.baseMipLevel = 0u;
+	range.levelCount = 1u;
+	range.baseArrayLayer = 0u;
+	range.layerCount = 1u;
+	return range;
+}
+
+vulkr::Attachment createColorAttachment(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout, VkAttachmentLoadOp loadOp)
+{
+	vulkr::Attachment attachment{};
+	attachment.format = format;
+	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	attachment.loadOp = loadOp;
+	attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachment.initialLayout = initialLayout;
+	attachment.finalLayout = finalLayout;
+	return attachment;
+}
+
+vulkr::Attachment createDepthAttachment(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout)
+{
+	vulkr::Attachment attachment{};
+	attachment.format = format;
+	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachment.initialLayout = initialLayout;
+	attachment.finalLayout = finalLayout;
+	return attachment;
+}
+
+VkAttachmentReference2 attachmentReference(uint32_t attachment, VkImageLayout layout)
+{
+	VkAttachmentReference2 reference{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
+	reference.pNext = nullptr;
+	reference.attachment = attachment;
+	reference.layout = layout;
+	reference.aspectMask = 0u;
+	return reference;
+}
+
+void addAttachment(std::vector<vulkr::Attachment> &attachments, std::vector<VkAttachmentReference2> &references, const vulkr::Attachment &attachment, VkImageLayout layout)
+{
+	references.push_back(attachmentReference(static_cast<uint32_t>(attachments.size()), layout));
+	attachments.push_back(attachment);
+}
+
+/* Builds the pair of external subpass dependencies every render pass in this app uses: the first one
+ * describes what the incoming work produced, the last one publishes the attachment writes. The barrier
+ * structs must outlive the render pass creation call, so the caller owns them. */
+std::vector<VkSubpassDependency2> makeSubpassDependencies(
+	VkMemoryBarrier2 &firstBarrier,
+	VkMemoryBarrier2 &lastBarrier,
+	VkPipelineStageFlags2 firstSrcStageMask,
+	VkAccessFlags2 firstSrcAccessMask,
+	VkPipelineStageFlags2 firstDstStageMask,
+	VkAccessFlags2 firstDstAccessMask)
+{
+	firstBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	firstBarrier.pNext = nullptr;
+	firstBarrier.srcStageMask = firstSrcStageMask;
+	firstBarrier.srcAccessMask = firstSrcAccessMask;
+	firstBarrier.dstStageMask = firstDstStageMask;
+	firstBarrier.dstAccessMask = firstDstAccessMask;
+
+	lastBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	lastBarrier.pNext = nullptr;
+	lastBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	lastBarrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	lastBarrier.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+	lastBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+
+	std::vector<VkSubpassDependency2> dependencies(2);
+	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+	dependencies[0].pNext = &firstBarrier;
+	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+	dependencies[0].dstSubpass = 0u;
+	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+	dependencies[1].pNext = &lastBarrier;
+	dependencies[1].srcSubpass = 0u;
+	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	return dependencies;
+}
+} // namespace
+
+// TODO move this into raytracing helpers file when it's created
 VkTransformMatrixKHR toTransformMatrixKHR(glm::mat4 matrix)
 {
 	glm::mat4 temp = glm::transpose(matrix);
@@ -37,6 +188,155 @@ VkTransformMatrixKHR toTransformMatrixKHR(glm::mat4 matrix)
 
 namespace vulkr
 {
+
+namespace
+{
+VertexInputState createObjVertexInputState(bool includeColor)
+{
+	VertexInputState state{};
+
+	VkVertexInputBindingDescription binding{};
+	binding.binding = 0u;
+	binding.stride = sizeof(VertexObj);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	state.bindingDescriptions.push_back(binding);
+
+	state.attributeDescriptions =
+	{
+		{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) },
+		{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, normal) },
+	};
+	if (includeColor)
+	{
+		state.attributeDescriptions.push_back({ 2u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, color) });
+	}
+	state.attributeDescriptions.push_back({ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(VertexObj, textureCoordinate) });
+	return state;
+}
+
+VertexInputState createGltfVertexInputState()
+{
+	using GltfVertex = vulkr::gltf::SceneAsset::Vertex;
+
+	VertexInputState state{};
+
+	VkVertexInputBindingDescription binding{};
+	binding.binding = 0u;
+	binding.stride = sizeof(GltfVertex);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	state.bindingDescriptions.push_back(binding);
+
+	state.attributeDescriptions =
+	{
+		{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GltfVertex, pos) },
+		{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GltfVertex, normal) },
+		{ 2u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(GltfVertex, uv0) },
+		{ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(GltfVertex, uv1) },
+		{ 4u, 0u, VK_FORMAT_R32G32B32A32_UINT, offsetof(GltfVertex, joint0) },
+		{ 5u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GltfVertex, weight0) },
+		{ 6u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GltfVertex, color) },
+	};
+	return state;
+}
+
+ViewportState createViewportState(VkExtent2D extent)
+{
+	ViewportState state{};
+
+	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
+	state.viewports.push_back(viewport);
+
+	VkRect2D scissor{};
+	scissor.offset = { 0, 0 };
+	scissor.extent = extent;
+	state.scissors.push_back(scissor);
+
+	return state;
+}
+
+InputAssemblyState createInputAssemblyState()
+{
+	InputAssemblyState state{};
+	state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	state.primitiveRestartEnable = VK_FALSE;
+	return state;
+}
+
+RasterizationState createRasterizationState(VkCullModeFlags cullMode)
+{
+	RasterizationState state{};
+	state.depthClampEnable = VK_FALSE;
+	state.rasterizerDiscardEnable = VK_FALSE;
+	state.polygonMode = VK_POLYGON_MODE_FILL;
+	state.cullMode = cullMode;
+	state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	state.lineWidth = 1.0f;
+	state.depthBiasEnable = VK_FALSE;
+	return state;
+}
+
+MultisampleState createMultisampleState()
+{
+	MultisampleState state{};
+	state.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	state.sampleShadingEnable = VK_FALSE;
+	return state;
+}
+
+DepthStencilState createDepthStencilState(bool depthTestEnabled)
+{
+	DepthStencilState state{};
+	state.depthTestEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
+	state.depthWriteEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
+	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
+	state.depthCompareOp = depthTestEnabled ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_ALWAYS;
+	state.depthBoundsTestEnable = VK_FALSE;
+	state.stencilTestEnable = VK_FALSE;
+	return state;
+}
+
+ColorBlendState createColorBlendState(uint32_t attachmentCount)
+{
+	ColorBlendState state{};
+	state.logicOpEnable = VK_FALSE;
+	state.logicOp = VK_LOGIC_OP_COPY;
+	state.attachments.resize(attachmentCount);
+	state.blendConstants[0] = 0.0f;
+	state.blendConstants[1] = 0.0f;
+	state.blendConstants[2] = 0.0f;
+	state.blendConstants[3] = 0.0f;
+	return state;
+}
+
+PipelineData createGraphicsPipeline(
+	Device &device,
+	RenderPass &renderPass,
+	const std::vector<ShaderModule> &shaderModules,
+	const std::vector<VkDescriptorSetLayout> &descriptorSetLayouts,
+	const std::vector<VkPushConstantRange> &pushConstantRanges,
+	VertexInputState vertexInputState,
+	ViewportState viewportState,
+	RasterizationState rasterizationState,
+	DepthStencilState depthStencilState,
+	ColorBlendState colorBlendState)
+{
+	std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
+		std::make_unique<PipelineLayout>(device, shaderModules, descriptorSetLayouts, pushConstantRanges),
+		renderPass,
+		std::move(vertexInputState),
+		createInputAssemblyState(),
+		std::move(viewportState),
+		rasterizationState,
+		createMultisampleState(),
+		depthStencilState,
+		colorBlendState,
+		std::vector<VkDynamicState>{}
+	);
+	std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(device, *pipelineState, nullptr);
+
+	return PipelineData{ std::move(pipeline), std::move(pipelineState) };
+}
+} // namespace
 
 MainApp::MainApp(Platform &platform, std::string name) : Application{ platform, name } {}
 
@@ -150,8 +450,6 @@ void MainApp::cleanupSwapchain()
 	pipelines.offscreen.pipelineState.reset();
 	pipelines.postProcess.pipeline.reset();
 	pipelines.postProcess.pipelineState.reset();
-	pipelines.computeModelAnimation.pipeline.reset();
-	pipelines.computeModelAnimation.pipelineState.reset();
 	pipelines.computeParticleCalculate.pipeline.reset();
 	pipelines.computeParticleCalculate.pipelineState.reset();
 	pipelines.computeParticleIntegrate.pipeline.reset();
@@ -172,45 +470,11 @@ void MainApp::cleanupSwapchain()
 	pipelines.deferredShading.pipelineState.reset();
 
 	// Renderpasses
-	mainRenderPass.renderPass.reset();
-	mainRenderPass.subpasses.clear();
-	mainRenderPass.inputAttachments.clear();
-	mainRenderPass.colorAttachments.clear();
-	mainRenderPass.resolveAttachments.clear();
-	mainRenderPass.depthStencilAttachments.clear();
-	mainRenderPass.preserveAttachments.clear();
-
-	mrtGeometryBufferRenderPass.renderPass.reset();
-	mrtGeometryBufferRenderPass.subpasses.clear();
-	mrtGeometryBufferRenderPass.inputAttachments.clear();
-	mrtGeometryBufferRenderPass.colorAttachments.clear();
-	mrtGeometryBufferRenderPass.resolveAttachments.clear();
-	mrtGeometryBufferRenderPass.depthStencilAttachments.clear();
-	mrtGeometryBufferRenderPass.preserveAttachments.clear();
-
-	deferredShadingRenderPass.renderPass.reset();
-	deferredShadingRenderPass.subpasses.clear();
-	deferredShadingRenderPass.inputAttachments.clear();
-	deferredShadingRenderPass.colorAttachments.clear();
-	deferredShadingRenderPass.resolveAttachments.clear();
-	deferredShadingRenderPass.depthStencilAttachments.clear();
-	deferredShadingRenderPass.preserveAttachments.clear();
-
-	postRenderPass.renderPass.reset();
-	postRenderPass.subpasses.clear();
-	postRenderPass.inputAttachments.clear();
-	postRenderPass.colorAttachments.clear();
-	postRenderPass.resolveAttachments.clear();
-	postRenderPass.depthStencilAttachments.clear();
-	postRenderPass.preserveAttachments.clear();
-
-	postProcessUiRenderPass.renderPass.reset();
-	postProcessUiRenderPass.subpasses.clear();
-	postProcessUiRenderPass.inputAttachments.clear();
-	postProcessUiRenderPass.colorAttachments.clear();
-	postProcessUiRenderPass.resolveAttachments.clear();
-	postProcessUiRenderPass.depthStencilAttachments.clear();
-	postProcessUiRenderPass.preserveAttachments.clear();
+	mainRenderPass.reset();
+	mrtGeometryBufferRenderPass.reset();
+	deferredShadingRenderPass.reset();
+	postRenderPass.reset();
+	postProcessUiRenderPass.reset();
 
 	// Swapchain
 	swapchain.reset();
@@ -249,9 +513,9 @@ void MainApp::cleanupSwapchain()
 	color0ImageView.reset();
 	materialIndexImageView.reset();
 
-	for (uint8_t i = 0; i < std::thread::hardware_concurrency(); ++i)
+	for (uint32_t i = 0; i < maxFramesInFlight; ++i)
 	{
-		initCommandPools[i].reset();
+		frameData.commandPools[i].reset();
 	}
 
 	descriptorPool.reset();
@@ -280,46 +544,16 @@ void MainApp::prepare()
 	int32_t desiredQueueFamilyIndex = device->getQueueFamilyIndexByFlags(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, true);
 
 	// TODO: check if ray tracing requires a compute queue, currently it is just using the graphics queue and not checking for compute capabilities
-	if (desiredQueueFamilyIndex >= 0)
-	{
-		m_graphicsQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
-		m_computeQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
-		m_presentQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
-		m_transferQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
-	}
-	else
+	if (desiredQueueFamilyIndex < 0)
 	{
 		// TODO: add concurrency with separate transfer queues
 		LOGEANDABORT("TODO: Devices where a queue supporting graphics, compute and transfer do not exist are not supported yet");
-
-		// Find a queue that supports graphics and present operations
-		int32_t desiredGraphicsQueueFamilyIndex = device->getQueueFamilyIndexByFlags(VK_QUEUE_GRAPHICS_BIT, true);
-		if (desiredGraphicsQueueFamilyIndex >= 0)
-		{
-			m_graphicsQueue = device->getQueue(to_u32(desiredGraphicsQueueFamilyIndex), 0u);
-			m_presentQueue = device->getQueue(to_u32(desiredGraphicsQueueFamilyIndex), 0u);
-		}
-		else
-		{
-			int32_t graphicsQueueFamilyIndex = device->getQueueFamilyIndexByFlags(VK_QUEUE_GRAPHICS_BIT, false);
-			int32_t presentQueueFamilyIndex = device->getQueueFamilyIndexByFlags(0u, true);
-
-			if (graphicsQueueFamilyIndex < 0 || presentQueueFamilyIndex < 0)
-			{
-				LOGEANDABORT("Unable to find a queue that supports graphics and/or presentation")
-			}
-			m_graphicsQueue = device->getQueue(to_u32(graphicsQueueFamilyIndex), 0u);
-			m_presentQueue = device->getQueue(to_u32(presentQueueFamilyIndex), 0u);
-		}
-
-		// Find a queue that supports transfer operations
-		int32_t desiredTransferQueueFamilyIndex = device->getQueueFamilyIndexByFlags(VK_QUEUE_TRANSFER_BIT, false);
-		if (desiredTransferQueueFamilyIndex < 0)
-		{
-			LOGEANDABORT("Unable to find a queue that supports transfer operations");
-			m_transferQueue = device->getQueue(to_u32(desiredTransferQueueFamilyIndex), 0u);
-		}
 	}
+
+	m_graphicsQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
+	m_computeQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
+	m_presentQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
+	m_transferQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
 
 	createSwapchain();
 	createCommandPools();
@@ -338,7 +572,6 @@ void MainApp::prepare()
 
 	createDescriptorSetLayouts();
 	createMainRasterizationPipeline();
-	//createModelAnimationComputePipeline();
 	createPostProcessingPipeline();
 	createPbrRasterizationPipeline();
 	createMrtGeometryBufferPipeline();
@@ -465,81 +698,34 @@ void MainApp::update()
 		? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
 		: VK_IMAGE_ASPECT_DEPTH_BIT;
 
-	VkImageMemoryBarrier2 transitionDepthLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionDepthLayoutBarrier.pNext = nullptr;
-	transitionDepthLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	transitionDepthLayoutBarrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	transitionDepthLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-	transitionDepthLayoutBarrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	transitionDepthLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionDepthLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	transitionDepthLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionDepthLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionDepthLayoutBarrier.image = depthImageView->getImage()->getHandle();
-	transitionDepthLayoutBarrier.subresourceRange = { depthAspectMask, 0u, 1u, 0u, 1u };
-
-	VkDependencyInfo depthDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	depthDependencyInfo.pNext = nullptr;
-	depthDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	depthDependencyInfo.memoryBarrierCount = 0u;
-	depthDependencyInfo.pMemoryBarriers = nullptr;
-	depthDependencyInfo.bufferMemoryBarrierCount = 0u;
-	depthDependencyInfo.pBufferMemoryBarriers = nullptr;
-	depthDependencyInfo.imageMemoryBarrierCount = 1u;
-	depthDependencyInfo.pImageMemoryBarriers = &transitionDepthLayoutBarrier;
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &depthDependencyInfo);
+	VkImageSubresourceRange depthSubresourceRange{ depthAspectMask, 0u, 1u, 0u, 1u };
+	frameData.commandBuffers[currentFrame][0]->imageBarrier(
+		depthImageView->getImage()->getHandle(),
+		depthSubresourceRange,
+		VK_IMAGE_LAYOUT_UNDEFINED,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
 	// Invoke compute shader to compute particle positions and velocity
 	computeParticles();
 
-	// Compute vertices with compute shader; need to uncomment createModelAnimationComputePipeline if using this TODO: fix the validation errors that happen when this is enabled, might be due to incorrect sytnax with obj buffer in animate.comp or the fact that the objBuffer is readonly? Not totally sure.
-	//animateWithCompute(); 
+	// The particle integrate dispatch wrote the instance buffer that the scene pass reads
+	const VkPipelineStageFlags2 sceneStage = activeRenderingTechnique == RenderingTechnique::RAY_TRACING
+		? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+		: VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+		sceneStage, VK_ACCESS_2_SHADER_READ_BIT);
 
 	if (activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
 	{
-		// Add memory barrier to ensure that the particleIntegrate computer shader has finished writing to the currentFrameObjInstanceBuffer
-		VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		memoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-		memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 1u;
-		dependencyInfo.pMemoryBarriers = &memoryBarrier;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-
 		raytrace();
 	}
 	else if (activeRenderingTechnique == RenderingTechnique::FORWARD)
 	{
-		// Add memory barrier to ensure that the particleIntegrate computer shader has finished writing to the currentFrameObjInstanceBuffer
-		VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		memoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-		memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 1u;
-		dependencyInfo.pMemoryBarriers = &memoryBarrier;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-
 		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*mainRenderPass.renderPass, *(frameData.offscreenFramebuffers[currentFrame]), swapchain->getProperties().imageExtent, offscreenFramebufferClearValues, VK_SUBPASS_CONTENTS_INLINE);
 		rasterizeObj();
 		rasterizeGltf();
@@ -547,25 +733,6 @@ void MainApp::update()
 	}
 	else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
 	{
-		// Add memory barrier to ensure that the particleIntegrate computer shader has finished writing to the currentFrameObjInstanceBuffer
-		VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		memoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-		memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 1u;
-		dependencyInfo.pMemoryBarriers = &memoryBarrier;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-
 		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*mrtGeometryBufferRenderPass.renderPass, *(frameData.geometryBufferFramebuffers[currentFrame]), swapchain->getProperties().imageExtent, geometryBufferFramebufferClearValues, VK_SUBPASS_CONTENTS_INLINE);
 		rasterizeObjDeferred();
 		rasterizeGltf();
@@ -577,48 +744,13 @@ void MainApp::update()
 
 	// I have setup a subpass dependency to ensure that the render pass waits for the swapchain to finish reading from the image before accessing it
 	// hence I don't need to set the wait stages to VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT 
-	VkCommandBufferSubmitInfo offscreenCommandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	offscreenCommandBufferSubmitInfo.pNext = nullptr;
-	offscreenCommandBufferSubmitInfo.commandBuffer = frameData.commandBuffers[currentFrame][0]->getHandle();
-	offscreenCommandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSemaphoreSubmitInfo offScreenWaitSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	offScreenWaitSemaphoreSubmitInfo.pNext = nullptr;
-	offScreenWaitSemaphoreSubmitInfo.semaphore = frameData.imageAvailableSemaphores[currentFrame];
-	offScreenWaitSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
-	offScreenWaitSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-	offScreenWaitSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSemaphoreSubmitInfo offScreenSignalSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	offScreenSignalSemaphoreSubmitInfo.pNext = nullptr;
-	offScreenSignalSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
-	offScreenSignalSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	offScreenSignalSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	if (activeRenderingTechnique == RenderingTechnique::FORWARD || activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
-	{
-		// Signal the offscreenRenderingFinishedSemaphores so that the post processing step can begin
-		offScreenSignalSemaphoreSubmitInfo.semaphore = frameData.offscreenRenderingFinishedSemaphores[currentFrame];
-	}
-	else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
-	{
-		// Signal geometryBufferPopulationFinishedSemaphores so that the deferred rendering pass step could begin
-		offScreenSignalSemaphoreSubmitInfo.semaphore = frameData.geometryBufferPopulationFinishedSemaphores[currentFrame];
-	}
-	else
-	{
-		LOGEANDABORT("Unexpectly, activeRenderingTechnique is neither FORWARD, RAY_TRACING or DEFERRED.");
-	}
-
-	VkSubmitInfo2 offscreenPassSubmitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	offscreenPassSubmitInfo.pNext = nullptr;
-	offscreenPassSubmitInfo.flags = 0u;
-	offscreenPassSubmitInfo.waitSemaphoreInfoCount = 1u;
-	offscreenPassSubmitInfo.pWaitSemaphoreInfos = &offScreenWaitSemaphoreSubmitInfo;
-	offscreenPassSubmitInfo.commandBufferInfoCount = 1u;
-	offscreenPassSubmitInfo.pCommandBufferInfos = &offscreenCommandBufferSubmitInfo;
-	offscreenPassSubmitInfo.signalSemaphoreInfoCount = 1u;
-	offscreenPassSubmitInfo.pSignalSemaphoreInfos = &offScreenSignalSemaphoreSubmitInfo;
+	const VkSemaphoreSubmitInfo offscreenWait = semaphoreSubmitInfo(frameData.imageAvailableSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+	const VkSemaphore offscreenFinishedSemaphore = activeRenderingTechnique == RenderingTechnique::DEFERRED
+		? frameData.geometryBufferPopulationFinishedSemaphores[currentFrame]
+		: frameData.offscreenRenderingFinishedSemaphores[currentFrame];
+	const VkSemaphoreSubmitInfo offscreenSignal = semaphoreSubmitInfo(offscreenFinishedSemaphore, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo offscreenCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][0]->getHandle());
+	const VkSubmitInfo2 offscreenPassSubmitInfo = submitInfo(offscreenWait, offscreenCommandBuffer, offscreenSignal);
 
 	// Deferred shading pass
 	if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
@@ -633,72 +765,26 @@ void MainApp::update()
 	}
 
 	// This is outside of if statement above so that it could be conditionally added to the submit info buffer later in this method
-	VkCommandBufferSubmitInfo deferredShadingCommandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	deferredShadingCommandBufferSubmitInfo.pNext = nullptr;
-	deferredShadingCommandBufferSubmitInfo.commandBuffer = frameData.commandBuffers[currentFrame][3]->getHandle();
-	deferredShadingCommandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSemaphoreSubmitInfo deferredShadingWaitSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	deferredShadingWaitSemaphoreSubmitInfo.pNext = nullptr;
-	deferredShadingWaitSemaphoreSubmitInfo.semaphore = frameData.geometryBufferPopulationFinishedSemaphores[currentFrame];
-	deferredShadingWaitSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
-	deferredShadingWaitSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deferredShadingWaitSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSemaphoreSubmitInfo deferredShadingSignalSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	deferredShadingSignalSemaphoreSubmitInfo.pNext = nullptr;
-	deferredShadingSignalSemaphoreSubmitInfo.semaphore = frameData.offscreenRenderingFinishedSemaphores[currentFrame];
-	deferredShadingSignalSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
-	deferredShadingSignalSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	deferredShadingSignalSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSubmitInfo2 deferredShadingPassSubmitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	deferredShadingPassSubmitInfo.pNext = nullptr;
-	deferredShadingPassSubmitInfo.flags = 0u;
-	deferredShadingPassSubmitInfo.waitSemaphoreInfoCount = 1u;
-	deferredShadingPassSubmitInfo.pWaitSemaphoreInfos = &deferredShadingWaitSemaphoreSubmitInfo;
-	deferredShadingPassSubmitInfo.commandBufferInfoCount = 1u;
-	deferredShadingPassSubmitInfo.pCommandBufferInfos = &deferredShadingCommandBufferSubmitInfo;
-	deferredShadingPassSubmitInfo.signalSemaphoreInfoCount = 1u;
-	deferredShadingPassSubmitInfo.pSignalSemaphoreInfos = &deferredShadingSignalSemaphoreSubmitInfo;
+	const VkSemaphoreSubmitInfo deferredShadingWait = semaphoreSubmitInfo(frameData.geometryBufferPopulationFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+	const VkSemaphoreSubmitInfo deferredShadingSignal = semaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo deferredShadingCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][3]->getHandle());
+	const VkSubmitInfo2 deferredShadingPassSubmitInfo = submitInfo(deferredShadingWait, deferredShadingCommandBuffer, deferredShadingSignal);
 
 	// Begin command buffer for the post process (TAA resolve) pass
 	frameData.commandBuffers[currentFrame][1]->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
 
-	VkImageSubresourceRange subresourceRange = {};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = 0u;
-	subresourceRange.levelCount = 1u;
-	subresourceRange.baseArrayLayer = 0u;
-	subresourceRange.layerCount = 1u;
-
 	// Order the previous frame's history copy against the history reads below. The history image is written by
 	// the copy in an earlier submission, so a semaphore cannot order it; a barrier does since submissions to a
 	// queue are ordered.
-	VkImageMemoryBarrier2 historyReadBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	historyReadBarrier.pNext = nullptr;
-	historyReadBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	historyReadBarrier.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	historyReadBarrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-	historyReadBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	historyReadBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	historyReadBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	historyReadBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	historyReadBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	historyReadBarrier.image = historyImageView->getImage()->getHandle();
-	historyReadBarrier.subresourceRange = subresourceRange;
-
-	VkDependencyInfo historyReadDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	historyReadDependencyInfo.pNext = nullptr;
-	historyReadDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	historyReadDependencyInfo.memoryBarrierCount = 0u;
-	historyReadDependencyInfo.pMemoryBarriers = nullptr;
-	historyReadDependencyInfo.bufferMemoryBarrierCount = 0u;
-	historyReadDependencyInfo.pBufferMemoryBarriers = nullptr;
-	historyReadDependencyInfo.imageMemoryBarrierCount = 1u;
-	historyReadDependencyInfo.pImageMemoryBarriers = &historyReadBarrier;
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][1]->getHandle(), &historyReadDependencyInfo);
+	frameData.commandBuffers[currentFrame][1]->imageBarrier(
+		historyImageView->getImage()->getHandle(),
+		colorSubresourceRange(),
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_SHADER_READ_BIT);
 
 	// The resolve pass runs unconditionally: when TAA is disabled it simply copies the scene color through to the
 	// post process image, which is the image that gets presented
@@ -712,102 +798,60 @@ void MainApp::update()
 	// Wait on postProcess pass to complete before copy operations
 	// I have setup a subpass dependency to ensure that the render pass waits for the swapchain to finish reading from the image before accessing it
 	// hence I don't need to set the wait stages to VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT 0`
-	VkCommandBufferSubmitInfo postProcessCommandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	postProcessCommandBufferSubmitInfo.pNext = nullptr;
-	postProcessCommandBufferSubmitInfo.commandBuffer = frameData.commandBuffers[currentFrame][1]->getHandle();
-	postProcessCommandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSemaphoreSubmitInfo postProcessWaitSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	postProcessWaitSemaphoreSubmitInfo.pNext = nullptr;
-	postProcessWaitSemaphoreSubmitInfo.semaphore = frameData.offscreenRenderingFinishedSemaphores[currentFrame];
-	postProcessWaitSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
 	// The resolve pass samples the scene color and velocity images in the fragment shader, so the wait has to cover
 	// the vertex and fragment stages rather than only color attachment output
-	postProcessWaitSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	postProcessWaitSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSemaphoreSubmitInfo postProcessSignalSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	postProcessSignalSemaphoreSubmitInfo.pNext = nullptr;
-	postProcessSignalSemaphoreSubmitInfo.semaphore = frameData.postProcessRenderingFinishedSemaphores[currentFrame];
-	postProcessSignalSemaphoreSubmitInfo.value = 0u; // Optional: ignored since this isn't a timeline semaphore
-	postProcessSignalSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	postProcessSignalSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSubmitInfo2 postProcessPassSubmitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	postProcessPassSubmitInfo.pNext = nullptr;
-	postProcessPassSubmitInfo.flags = 0u;
-	postProcessPassSubmitInfo.waitSemaphoreInfoCount = 1u;
-	postProcessPassSubmitInfo.pWaitSemaphoreInfos = &postProcessWaitSemaphoreSubmitInfo;
-	postProcessPassSubmitInfo.commandBufferInfoCount = 1u;
-	postProcessPassSubmitInfo.pCommandBufferInfos = &postProcessCommandBufferSubmitInfo;
-	postProcessPassSubmitInfo.signalSemaphoreInfoCount = 1u;
-	postProcessPassSubmitInfo.pSignalSemaphoreInfos = &postProcessSignalSemaphoreSubmitInfo;
+	const VkSemaphoreSubmitInfo postProcessWait = semaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkSemaphoreSubmitInfo postProcessSignal = semaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo postProcessCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][1]->getHandle());
+	const VkSubmitInfo2 postProcessPassSubmitInfo = submitInfo(postProcessWait, postProcessCommandBuffer, postProcessSignal);
 
 	// Begin command buffer for the post process output copies, the UI composite and the presentation copy
 	frameData.commandBuffers[currentFrame][2]->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
 
-	// Prepare the current swapchain as a transfer destination
-	VkImageMemoryBarrier2 transitionSwapchainLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionSwapchainLayoutBarrier.pNext = nullptr;
-	transitionSwapchainLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait for all reads during and before transfers before we write to it during the transfer phase
-	transitionSwapchainLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-	transitionSwapchainLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-	transitionSwapchainLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionSwapchainLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionSwapchainLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionSwapchainLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionSwapchainLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionSwapchainLayoutBarrier.image = swapchain->getImages()[swapchainImageIndex]->getHandle();
-	transitionSwapchainLayoutBarrier.subresourceRange = subresourceRange;
+	const VkImageSubresourceRange subresourceRange = colorSubresourceRange();
 
-	// Prepare the historyImage as a transfer destination
-	VkImageMemoryBarrier2 transitionHistoryImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionHistoryImageLayoutBarrier.pNext = nullptr;
-	transitionHistoryImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; // Wait for the resolve pass to finish reading the history
-	transitionHistoryImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	transitionHistoryImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-	transitionHistoryImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionHistoryImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionHistoryImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionHistoryImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.image = historyImageView->getImage()->getHandle();
-	transitionHistoryImageLayoutBarrier.subresourceRange = subresourceRange;
+	// Prepare the current swapchain as a transfer destination
+	const VkImageMemoryBarrier2 transitionSwapchainLayoutBarrier = imageMemoryBarrier(
+		swapchain->getImages()[swapchainImageIndex]->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_UNDEFINED,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, // Wait for all reads during and before transfers before we write to it during the transfer phase
+		VK_ACCESS_2_TRANSFER_READ_BIT,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
 	// The post process image holds the resolve output and is the source of both the history snapshot and the copy
 	// to the swapchain image. The write being synchronized against is the layout transition performed at the end of
 	// the resolve render pass, which is covered by the global memory access mask rather than by the color
 	// attachment write scope alone.
-	VkImageMemoryBarrier2 postProcessImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	postProcessImageLayoutBarrier.pNext = nullptr;
-	postProcessImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	postProcessImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-	postProcessImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-	postProcessImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-	postProcessImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	postProcessImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	postProcessImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	postProcessImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	postProcessImageLayoutBarrier.image = postProcessImageView->getImage()->getHandle();
-	postProcessImageLayoutBarrier.subresourceRange = subresourceRange;
+	const VkImageMemoryBarrier2 postProcessImageLayoutBarrier = imageMemoryBarrier(
+		postProcessImageView->getImage()->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_READ_BIT);
+
+	// Prepare the historyImage as a transfer destination
+	const VkImageMemoryBarrier2 historyImageToTransferBarrier = imageMemoryBarrier(
+		historyImageView->getImage()->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, // Wait for the resolve pass to finish reading the history
+		VK_ACCESS_2_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
 	std::vector<VkImageMemoryBarrier2> transitionImageBarriersForWrites{ transitionSwapchainLayoutBarrier, postProcessImageLayoutBarrier };
 	if (taaActive)
 	{
-		transitionImageBarriersForWrites.push_back(transitionHistoryImageLayoutBarrier);
+		transitionImageBarriersForWrites.push_back(historyImageToTransferBarrier);
 	}
-
-	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = to_u32(transitionImageBarriersForWrites.size());
-	dependencyInfo.pImageMemoryBarriers = transitionImageBarriersForWrites.data();
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][2]->getHandle(), &dependencyInfo);
+	frameData.commandBuffers[currentFrame][2]->imageBarriers(transitionImageBarriersForWrites);
 
 	VkImageCopy outputImageCopyRegion{};
 	outputImageCopyRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
@@ -845,74 +889,48 @@ void MainApp::update()
 	// Make the composited image readable by the presentation copy and return the history image to the layout the
 	// resolve pass expects on the next frame. As above, the end of render pass layout transition is part of the
 	// write being synchronized against.
-	VkImageMemoryBarrier2 postProcessImageReadBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	postProcessImageReadBarrier.pNext = nullptr;
-	postProcessImageReadBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	postProcessImageReadBarrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-	postProcessImageReadBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-	postProcessImageReadBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-	postProcessImageReadBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	postProcessImageReadBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	postProcessImageReadBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	postProcessImageReadBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	postProcessImageReadBarrier.image = postProcessImageView->getImage()->getHandle();
-	postProcessImageReadBarrier.subresourceRange = subresourceRange;
+	const VkImageMemoryBarrier2 postProcessImageReadBarrier = imageMemoryBarrier(
+		postProcessImageView->getImage()->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_READ_BIT);
 
 	// Transition the history image back to the general layout
-	transitionHistoryImageLayoutBarrier.pNext = nullptr;
-	transitionHistoryImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait on transfer to finish
-	transitionHistoryImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionHistoryImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-	transitionHistoryImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionHistoryImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionHistoryImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionHistoryImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.image = historyImageView->getImage()->getHandle();
-	transitionHistoryImageLayoutBarrier.subresourceRange = subresourceRange;
+	const VkImageMemoryBarrier2 historyImageFromTransferBarrier = imageMemoryBarrier(
+		historyImageView->getImage()->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_IMAGE_LAYOUT_GENERAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, // Wait on transfer to finish
+		VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_NONE,
+		VK_ACCESS_2_NONE);
 
 	std::vector<VkImageMemoryBarrier2> transitionImageBarriers{ postProcessImageReadBarrier };
 	if (taaActive)
 	{
-		transitionImageBarriers.push_back(transitionHistoryImageLayoutBarrier);
+		transitionImageBarriers.push_back(historyImageFromTransferBarrier);
 	}
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = to_u32(transitionImageBarriers.size());
-	dependencyInfo.pImageMemoryBarriers = transitionImageBarriers.data();
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][2]->getHandle(), &dependencyInfo);
+	frameData.commandBuffers[currentFrame][2]->imageBarriers(transitionImageBarriers);
 
 	// Copy the resolved image (now including the UI) to the swapchain image
 	vkCmdCopyImage(frameData.commandBuffers[currentFrame][2]->getHandle(), postProcessImageView->getImage()->getHandle(), VK_IMAGE_LAYOUT_GENERAL, swapchain->getImages()[swapchainImageIndex]->getHandle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &outputImageCopyRegion);
 
 	// Transition the current swapchain image for presentation
-	transitionSwapchainLayoutBarrier.pNext = nullptr;
-	transitionSwapchainLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait for transfer to finish
-	transitionSwapchainLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionSwapchainLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT; // There was a validation error when VK_PIPELINE_STAGE_2_NONE is used, might be a validation bug but this should be equivalent
-	transitionSwapchainLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionSwapchainLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionSwapchainLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-	transitionSwapchainLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionSwapchainLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionSwapchainLayoutBarrier.image = swapchain->getImages()[swapchainImageIndex]->getHandle();
-	transitionSwapchainLayoutBarrier.subresourceRange = subresourceRange;
-
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = 1u;
-	dependencyInfo.pImageMemoryBarriers = &transitionSwapchainLayoutBarrier;
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][2]->getHandle(), &dependencyInfo);
+	frameData.commandBuffers[currentFrame][2]->imageBarrier(
+		swapchain->getImages()[swapchainImageIndex]->getHandle(),
+		subresourceRange,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		// There was a validation error when VK_PIPELINE_STAGE_2_NONE is used, might be a validation bug but this should be equivalent
+		VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+		VK_ACCESS_2_NONE);
 
 	// Keep the remembered jitter in sync with the image that was just stored as history
 	previousTaaJitter = postProcessPushConstants.currentJitter;
@@ -921,46 +939,22 @@ void MainApp::update()
 	frameData.commandBuffers[currentFrame][2]->end();
 
 	// Wait on post process pass before doing any transfer on resources written to during the previous stages
-	VkCommandBufferSubmitInfo outputImageTransferCommandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	outputImageTransferCommandBufferSubmitInfo.pNext = nullptr;
-	outputImageTransferCommandBufferSubmitInfo.commandBuffer = frameData.commandBuffers[currentFrame][2]->getHandle();
-	outputImageTransferCommandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSemaphoreSubmitInfo outputImageTransferWaitSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	outputImageTransferWaitSemaphoreSubmitInfo.pNext = nullptr;
-	outputImageTransferWaitSemaphoreSubmitInfo.semaphore = frameData.postProcessRenderingFinishedSemaphores[currentFrame];
-	outputImageTransferWaitSemaphoreSubmitInfo.value = 0ull; // Optional: ignored since this isn't a timeline semaphore
-	outputImageTransferWaitSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	outputImageTransferWaitSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSemaphoreSubmitInfo outputImageTransferSemaphoreSubmitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	outputImageTransferSemaphoreSubmitInfo.pNext = nullptr;
-	outputImageTransferSemaphoreSubmitInfo.semaphore = frameData.outputImageCopyFinishedSemaphores[swapchainImageIndex];
-	outputImageTransferSemaphoreSubmitInfo.value = 0ull; // Optional: ignored since this isn't a timeline semaphore
-	outputImageTransferSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	outputImageTransferSemaphoreSubmitInfo.deviceIndex = 0u; // replaces VkDeviceGroupSubmitInfo but we don't have that in our pNext chain so not used.
-
-	VkSubmitInfo2 outputImageTransferPassSubmitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	outputImageTransferPassSubmitInfo.pNext = nullptr;
-	outputImageTransferPassSubmitInfo.flags = 0u;
-	outputImageTransferPassSubmitInfo.waitSemaphoreInfoCount = 1u;
-	outputImageTransferPassSubmitInfo.pWaitSemaphoreInfos = &outputImageTransferWaitSemaphoreSubmitInfo;
-	outputImageTransferPassSubmitInfo.commandBufferInfoCount = 1u;
-	outputImageTransferPassSubmitInfo.pCommandBufferInfos = &outputImageTransferCommandBufferSubmitInfo;
-	outputImageTransferPassSubmitInfo.signalSemaphoreInfoCount = 1u;
-	outputImageTransferPassSubmitInfo.pSignalSemaphoreInfos = &outputImageTransferSemaphoreSubmitInfo;
+	const VkSemaphoreSubmitInfo outputImageTransferWait = semaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkSemaphoreSubmitInfo outputImageTransferSignal = semaphoreSubmitInfo(frameData.outputImageCopyFinishedSemaphores[swapchainImageIndex], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo outputImageTransferCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][2]->getHandle());
+	const VkSubmitInfo2 outputImageTransferPassSubmitInfo = submitInfo(outputImageTransferWait, outputImageTransferCommandBuffer, outputImageTransferSignal);
 
 	// Submit all command buffers
-	std::vector<VkSubmitInfo2> submitInfo;
-	submitInfo.push_back(offscreenPassSubmitInfo);
+	std::vector<VkSubmitInfo2> submitInfos;
+	submitInfos.push_back(offscreenPassSubmitInfo);
 	if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
 	{
-		submitInfo.push_back(deferredShadingPassSubmitInfo);
+		submitInfos.push_back(deferredShadingPassSubmitInfo);
 	}
-	submitInfo.push_back(postProcessPassSubmitInfo);
-	submitInfo.push_back(outputImageTransferPassSubmitInfo);
+	submitInfos.push_back(postProcessPassSubmitInfo);
+	submitInfos.push_back(outputImageTransferPassSubmitInfo);
 
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), to_u32(submitInfo.size()), submitInfo.data(), frameData.inFlightFences[currentFrame]));
+	m_graphicsQueue->submit(submitInfos, frameData.inFlightFences[currentFrame]);
 
 	VkPresentInfoKHR presentInfo{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
 	presentInfo.waitSemaphoreCount = 1u;
@@ -988,36 +982,19 @@ void MainApp::update()
 // TODO: this totally does not work and needs an entire overhaul, also need to handle recreate for raytracing
 void MainApp::recreateSwapchain()
 {
+	// TODO: update window width and height variables on window resize callback and resolve the swapchain recreation bug
 	LOGEANDABORT("Swapchain recreation is not supported");
-	// TODO: update window width and high variables on window resize callback??
-	// TODO: enable the imagesInFlight check in the update() function and resolve the swapchain recreation bug
-	device->waitIdle();
-	cleanupSwapchain();
+}
 
-	createSwapchain();
-	setupCamera();
-	createMainRenderPass();
-	createPostRenderPass();
-	createPostProcessUiRenderPass();
-	createMrtGeometryBufferRenderPass();
-	createDeferredShadingRenderPass();
-	createMainRasterizationPipeline();
-	createPostProcessingPipeline();
-	createPbrRasterizationPipeline();
-	createMrtGeometryBufferPipeline();
-	createDeferredShadingPipeline();
-	//createModelAnimationComputePipeline();
-	createDepthResources();
-	createFramebuffers();
-	createCommandBuffers();
-	createUniformBuffers();
-	createSSBOs();
-	createDescriptorPool();
-	createDescriptorSets();
-	updateRaytracingDescriptorSet();
-	createSceneInstances();
-
-	imagesInFlight.resize(swapchain->getImages().size(), VK_NULL_HANDLE);
+void MainApp::RenderPassData::reset()
+{
+	renderPass.reset();
+	subpasses.clear();
+	inputAttachments.clear();
+	colorAttachments.clear();
+	resolveAttachments.clear();
+	depthStencilAttachments.clear();
+	preserveAttachments.clear();
 }
 
 void MainApp::handleInputEvents(const InputEvent &inputEvent)
@@ -1191,49 +1168,12 @@ void MainApp::animateWusonInstances()
 	objInstanceBuffer->flush();
 }
 
-void MainApp::animateWithCompute()
-{
-	// TODO: we might require a buffer memory barrier similar to the code in the other compute workflows
-	const uint64_t wusonModelIndex{ getObjModelIndex(defaultObjModelFilePath + "wuson.obj") };
-
-	computePushConstants.indexCount = objModelRenderingDataList[wusonModelIndex].indicesCount;
-	computePushConstants.time = std::chrono::duration<float, std::chrono::seconds::period>(drawingTimer->elapsed()).count();
-
-	PipelineData &pipelineData = pipelines.computeModelAnimation;
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0, 1, &objectDescriptorSet->getHandle(), 0, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ComputePushConstants), &computePushConstants);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), objModelRenderingDataList[wusonModelIndex].indicesCount / m_workGroupSize, 1u, 1u);
-}
-
 void MainApp::computeParticles()
 {
-	// Acquire
+	// The compute and graphics queues must be the same family; the dispatch below is recorded into the graphics command buffer
 	if (m_graphicsQueue->getFamilyIndex() != m_computeQueue->getFamilyIndex())
 	{
 		LOGEANDABORT("Gotta verify this logic since we have assumed that computeQueue == graphicsQueue so far");
-		VkBufferMemoryBarrier2 bufferMemoryBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
-		bufferMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		bufferMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		bufferMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		bufferMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		bufferMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		bufferMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		bufferMemoryBarrier.buffer = particleBuffer->getHandle();
-		bufferMemoryBarrier.offset = 0ull;
-		bufferMemoryBarrier.size = particleBufferSize;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 0u;
-		dependencyInfo.pMemoryBarriers = nullptr;
-		dependencyInfo.bufferMemoryBarrierCount = 1u;
-		dependencyInfo.pBufferMemoryBarriers = &bufferMemoryBarrier;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
 	}
 
 	// First pass: Calculate particle movement
@@ -1243,23 +1183,9 @@ void MainApp::computeParticles()
 	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(computeParticlesPushConstants.particleCount / m_workGroupSize) + 1u, 1u, 1u);
 
 	// Add memory barrier to ensure that the computer shader has finished writing to the buffer
-	VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-	memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-	memoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-	memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
-	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 1u;
-	dependencyInfo.pMemoryBarriers = &memoryBarrier;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = 0u;
-	dependencyInfo.pImageMemoryBarriers = nullptr;
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
+	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
 	// Second pass: Integrate particles
 	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleIntegrate.pipeline->getBindPoint(), pipelines.computeParticleIntegrate.pipeline->getHandle());
@@ -1268,33 +1194,6 @@ void MainApp::computeParticles()
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleIntegrate.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ComputeParticlesPushConstants), &computeParticlesPushConstants);
 	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(computeParticlesPushConstants.particleCount / m_workGroupSize) + 1u, 1u, 1u); // round up invocation
 
-	// Release
-	if (m_graphicsQueue->getFamilyIndex() != m_computeQueue->getFamilyIndex())
-	{
-		LOGEANDABORT("Gotta verify this logic since we have assumed that computeQueue == graphicsQueue so far");
-		VkBufferMemoryBarrier2 bufferMemoryBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
-		bufferMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		bufferMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		bufferMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		bufferMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT; // TODO: is this correct
-		bufferMemoryBarrier.srcQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		bufferMemoryBarrier.dstQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		bufferMemoryBarrier.buffer = particleBuffer->getHandle();
-		bufferMemoryBarrier.offset = 0ull;
-		bufferMemoryBarrier.size = particleBufferSize;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 0u;
-		dependencyInfo.pMemoryBarriers = nullptr;
-		dependencyInfo.bufferMemoryBarrierCount = 1u;
-		dependencyInfo.pBufferMemoryBarriers = &bufferMemoryBarrier;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-	}
 }
 
 void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, uint32_t instanceIndex, uint32_t modelIndex, AlphaMaskFilter alphaMaskFilter, bool doubleSided)
@@ -1318,7 +1217,8 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 				continue;
 			}
 
-			std::vector<VkDescriptorSet> descriptorSets;
+			std::array<VkDescriptorSet, 5> descriptorSets{};
+			uint32_t descriptorSetCount{ 0u };
 			if (activeRenderingTechnique == RenderingTechnique::FORWARD)
 			{
 				descriptorSets =
@@ -1329,6 +1229,7 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 					node->mesh->uniformBuffer.descriptorSet,
 					gltfModelRenderingData.materialsBufferDescriptorSet->getHandle()
 				};
+				descriptorSetCount = to_u32(descriptorSets.size());
 
 				gltfPushConstants.cameraPos = cameraController->getCamera()->getPosition();
 				gltfPushConstants.materialIndex = primitive->material.index;
@@ -1339,17 +1240,16 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 			}
 			else if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
 			{
-				descriptorSets =
-				{
-					globalDescriptorSet->getHandle(),
-					objectDescriptorSet->getHandle(),
-					node->mesh->uniformBuffer.descriptorSet
-				};
+				descriptorSets[0] = globalDescriptorSet->getHandle();
+				descriptorSets[1] = objectDescriptorSet->getHandle();
+				descriptorSets[2] = node->mesh->uniformBuffer.descriptorSet;
+				descriptorSetCount = 3u;
 
 				// Only the alpha-masked pass's pipeline layout declares the per-material sampler set
 				if (alphaMaskFilter == AlphaMaskFilter::MASKED_ONLY)
 				{
-					descriptorSets.push_back(primitive->material.descriptorSet);
+					descriptorSets[3] = primitive->material.descriptorSet;
+					descriptorSetCount = 4u;
 				}
 
 				const vulkr::gltf::Texture *baseColorTexture = primitive->material.pbrWorkflows.specularGlossiness
@@ -1368,7 +1268,7 @@ void MainApp::renderNode(PipelineData *pipelineData, vulkr::gltf::Node *node, ui
 				vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(MrtGeometryBufferPushConstants), &mrtGeometryBufferPushConstants);
 			}
 
-			vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipeline->getBindPoint(), pipelineData->pipelineState->getPipelineLayout().getHandle(), 0, static_cast<uint32_t>(descriptorSets.size()), descriptorSets.data(), 0, NULL);
+			vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelineData->pipeline->getBindPoint(), pipelineData->pipelineState->getPipelineLayout().getHandle(), 0, descriptorSetCount, descriptorSets.data(), 0, NULL);
 
 			if (primitive->hasIndices)
 			{
@@ -1416,7 +1316,7 @@ void MainApp::rasterizeGltf()
 
 			for (auto node : model.nodes)
 			{
-				renderNode(pipelineData, node, index, gltfInstances[index].modelIndex, alphaMaskFilter, doubleSided);
+				renderNode(pipelineData, node, index, to_u32(gltfInstances[index].modelIndex), alphaMaskFilter, doubleSided);
 			}
 		}
 	};
@@ -1733,7 +1633,6 @@ void MainApp::createDevice()
 	std::unique_ptr<PhysicalDevice> physicalDevice = m_instance->getSuitablePhysicalDevice();
 
 	m_workGroupSize = std::min(64u, physicalDevice->getProperties().limits.maxComputeWorkGroupSize[0]);
-	m_shadedMemorySize = std::min(1024u, physicalDevice->getProperties().limits.maxComputeSharedMemorySize);
 
 	device = std::make_unique<Device>(std::move(physicalDevice), m_surface, deviceExtensions);
 }
@@ -1756,61 +1655,11 @@ void MainApp::setupCamera()
 void MainApp::createMainRenderPass()
 {
 	std::vector<Attachment> attachments;
-	Attachment outputImageAttachment{}; // outputImage
-	outputImageAttachment.format = outputImageView->getFormat();
-	outputImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	outputImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	outputImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	outputImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	outputImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	outputImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	// The post processing pass samples this image, so it has to stay in the general layout for both the
+	// The post processing pass samples the output image, so it has to stay in the general layout for both the
 	// rasterization and raytracing paths instead of the optimal color attachment layout.
-	outputImageAttachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-	attachments.push_back(outputImageAttachment);
-
-	VkAttachmentReference2 outputImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	outputImageAttachmentRef.pNext = nullptr;
-	outputImageAttachmentRef.attachment = 0u;
-	outputImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	outputImageAttachmentRef.aspectMask = 0u;
-	mainRenderPass.colorAttachments.push_back(outputImageAttachmentRef);
-
-	Attachment velocityImageAttachment{}; // velocityImage
-	velocityImageAttachment.format = velocityImageView->getFormat();
-	velocityImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	velocityImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	velocityImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	velocityImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	velocityImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	velocityImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	velocityImageAttachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-	attachments.push_back(velocityImageAttachment);
-
-	VkAttachmentReference2 velocityImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	velocityImageAttachmentRef.pNext = nullptr;
-	velocityImageAttachmentRef.attachment = 1u;
-	velocityImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	velocityImageAttachmentRef.aspectMask = 0u;
-	mainRenderPass.colorAttachments.push_back(velocityImageAttachmentRef);
-
-	Attachment depthAttachment{};
-	depthAttachment.format = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
-	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	attachments.push_back(depthAttachment);
-
-	VkAttachmentReference2 depthAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	depthAttachmentRef.pNext = nullptr;
-	depthAttachmentRef.attachment = 2u;
-	depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachmentRef.aspectMask = 0u;
-	mainRenderPass.depthStencilAttachments.push_back(depthAttachmentRef);
+	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(outputImageView->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(velocityImageView->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mainRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	mainRenderPass.subpasses.emplace_back(
 		mainRenderPass.inputAttachments,
@@ -1821,38 +1670,14 @@ void MainApp::createMainRenderPass()
 		VK_PIPELINE_BIND_POINT_GRAPHICS
 	);
 
-	std::vector<VkSubpassDependency2> dependencies;
-	dependencies.resize(2);
-
-	VkMemoryBarrier2 memoryBarrierForFirstSubpassDependency = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-		.srcAccessMask = VK_ACCESS_2_NONE, // We don't have anything that we need to flush
-		.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-		.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-	};
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &memoryBarrierForFirstSubpassDependency;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u; // References the subpass index in the subpasses array
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	VkMemoryBarrier2 memoryBarrierForLastSubpassDependency = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-		.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT
-	};
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &memoryBarrierForLastSubpassDependency;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	VkMemoryBarrier2 firstBarrier{};
+	VkMemoryBarrier2 lastBarrier{};
+	// The pass clears every attachment, so there is nothing from the incoming work to flush
+	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_NONE,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
 	mainRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, mainRenderPass.subpasses, dependencies);
 	setDebugUtilsObjectName(device->getHandle(), mainRenderPass.renderPass->getHandle(), "mainRenderPass");
@@ -1864,23 +1689,7 @@ void MainApp::createPostRenderPass()
 	// input, and every pixel is written (the resolve either blends in the history or copies the scene color
 	// through), so the previous contents of the attachment do not need to be loaded.
 	std::vector<Attachment> attachments;
-	Attachment colorAttachment{}; // postProcessImage
-	colorAttachment.format = swapchain->getProperties().surfaceFormat.format;
-	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-	attachments.push_back(colorAttachment);
-
-	VkAttachmentReference2 colorAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	colorAttachmentRef.pNext = nullptr;
-	colorAttachmentRef.attachment = 0u;
-	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	colorAttachmentRef.aspectMask = 0u;
-	postRenderPass.colorAttachments.push_back(colorAttachmentRef);
+	addAttachment(attachments, postRenderPass.colorAttachments, createColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
 	postRenderPass.subpasses.emplace_back(
 		postRenderPass.inputAttachments,
@@ -1891,43 +1700,18 @@ void MainApp::createPostRenderPass()
 		VK_PIPELINE_BIND_POINT_GRAPHICS
 	);
 
-	std::vector<VkSubpassDependency2> dependencies;
-	dependencies.resize(2);
-
-	VkMemoryBarrier2 memoryBarrierForFirstSubpassDependency = {
-	.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-	.pNext = nullptr,
+	VkMemoryBarrier2 firstBarrier{};
+	VkMemoryBarrier2 lastBarrier{};
 	// The previous frame's history snapshot read this attachment, so that read has to complete before the pass
 	// starts writing it again; the fragment shader's own reads of the history/velocity/scene color images are
-	// ordered by the semaphore and the explicit barrier in the command buffer
-	.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-	.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
-	.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-	// Matches the UI pass dependencies exactly: the two render passes share one framebuffer, and a framebuffer is
-	// only compatible with render passes whose subpass dependencies agree on their stage and access masks
-	.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-	};
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &memoryBarrierForFirstSubpassDependency;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u; // References the subpass index in the subpasses array
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	VkMemoryBarrier2 memoryBarrierForLastSubpassDependency = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-		.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT
-	};
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &memoryBarrierForLastSubpassDependency;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	// ordered by the semaphore and the explicit barrier in the command buffer.
+	// These masks match the UI pass exactly: the two render passes share one framebuffer, and a framebuffer is
+	// only compatible with render passes whose subpass dependencies agree on their stage and access masks.
+	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
 	postRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, postRenderPass.subpasses, dependencies);
 	setDebugUtilsObjectName(device->getHandle(), postRenderPass.renderPass->getHandle(), "postProcessRenderPass");
@@ -1938,23 +1722,7 @@ void MainApp::createPostProcessUiRenderPass()
 	// ImGui is composited on top of the resolved image in a separate pass so that the TAA history (which is
 	// copied before this pass runs) never contains UI pixels.
 	std::vector<Attachment> attachments;
-	Attachment colorAttachment{};
-	colorAttachment.format = swapchain->getProperties().surfaceFormat.format;
-	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-	attachments.push_back(colorAttachment);
-
-	VkAttachmentReference2 colorAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	colorAttachmentRef.pNext = nullptr;
-	colorAttachmentRef.attachment = 0u;
-	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	colorAttachmentRef.aspectMask = 0u;
-	postProcessUiRenderPass.colorAttachments.push_back(colorAttachmentRef);
+	addAttachment(attachments, postProcessUiRenderPass.colorAttachments, createColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_LOAD), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
 	postProcessUiRenderPass.subpasses.emplace_back(
 		postProcessUiRenderPass.inputAttachments,
@@ -1965,38 +1733,15 @@ void MainApp::createPostProcessUiRenderPass()
 		VK_PIPELINE_BIND_POINT_GRAPHICS
 	);
 
-	std::vector<VkSubpassDependency2> dependencies;
-	dependencies.resize(2);
-
-	VkMemoryBarrier2 memoryBarrierForFirstSubpassDependency = {
-	.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-	.pNext = nullptr,
+	VkMemoryBarrier2 firstBarrier{};
+	VkMemoryBarrier2 lastBarrier{};
 	// The resolve pass wrote the attachment and the history copy read it; both have to be ordered before this
 	// pass loads the resolved image and blends the UI over it
-	.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-	.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
-	.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-	.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-	};
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &memoryBarrierForFirstSubpassDependency;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u;
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	VkMemoryBarrier2 memoryBarrierForLastSubpassDependency = {
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-		.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT
-	};
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &memoryBarrierForLastSubpassDependency;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
 	postProcessUiRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, postProcessUiRenderPass.subpasses, dependencies);
 	setDebugUtilsObjectName(device->getHandle(), postProcessUiRenderPass.renderPass->getHandle(), "postProcessUiRenderPass");
@@ -2005,131 +1750,16 @@ void MainApp::createPostProcessUiRenderPass()
 void MainApp::createMrtGeometryBufferRenderPass()
 {
 	std::vector<Attachment> attachments;
-	Attachment positionImageAttachment{}; // positionImage
-	positionImageAttachment.format = positionImageView->getFormat();
-	positionImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	positionImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	positionImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	positionImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	positionImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	positionImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	positionImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(positionImageAttachment);
-
-	VkAttachmentReference2 positionImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	positionImageAttachmentRef.pNext = nullptr;
-	positionImageAttachmentRef.attachment = 0u;
-	positionImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	positionImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(positionImageAttachmentRef);
-
-	Attachment normalImageAttachment{}; // normalImage
-	normalImageAttachment.format = normalImageView->getFormat();
-	normalImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	normalImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	normalImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	normalImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	normalImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	normalImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	normalImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(normalImageAttachment);
-
-	VkAttachmentReference2 normalImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	normalImageAttachmentRef.pNext = nullptr;
-	normalImageAttachmentRef.attachment = 1u;
-	normalImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	normalImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(normalImageAttachmentRef);
-
-	Attachment uv0ImageAttachment{}; // uv0Image
-	uv0ImageAttachment.format = uv0ImageView->getFormat();
-	uv0ImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	uv0ImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	uv0ImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	uv0ImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	uv0ImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	uv0ImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	uv0ImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(uv0ImageAttachment);
-
-	VkAttachmentReference2 uv0ImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	uv0ImageAttachmentRef.pNext = nullptr;
-	uv0ImageAttachmentRef.attachment = 2u;
-	uv0ImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	uv0ImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(uv0ImageAttachmentRef);
-
-	Attachment uv1ImageAttachment{}; // uv1Image
-	uv1ImageAttachment.format = uv1ImageView->getFormat();
-	uv1ImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	uv1ImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	uv1ImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	uv1ImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	uv1ImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	uv1ImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	uv1ImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(uv1ImageAttachment);
-
-	VkAttachmentReference2 uv1ImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	uv1ImageAttachmentRef.pNext = nullptr;
-	uv1ImageAttachmentRef.attachment = 3u;
-	uv1ImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	uv1ImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(uv1ImageAttachmentRef);
-
-	Attachment color0ImageAttachment{}; // color0Image
-	color0ImageAttachment.format = color0ImageView->getFormat();
-	color0ImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	color0ImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	color0ImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	color0ImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	color0ImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	color0ImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	color0ImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(color0ImageAttachment);
-
-	VkAttachmentReference2 color0ImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	color0ImageAttachmentRef.pNext = nullptr;
-	color0ImageAttachmentRef.attachment = 4u;
-	color0ImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color0ImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(color0ImageAttachmentRef);
-
-	Attachment materialIndexImageAttachment{}; // materialIndexImage
-	materialIndexImageAttachment.format = materialIndexImageView->getFormat();
-	materialIndexImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	materialIndexImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	materialIndexImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	materialIndexImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	materialIndexImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	materialIndexImageAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	materialIndexImageAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	attachments.push_back(materialIndexImageAttachment);
-
-	VkAttachmentReference2 materialIndexImageAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	materialIndexImageAttachmentRef.pNext = nullptr;
-	materialIndexImageAttachmentRef.attachment = 5u;
-	materialIndexImageAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	materialIndexImageAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.colorAttachments.push_back(materialIndexImageAttachmentRef);
-
-	Attachment depthAttachment{};
-	depthAttachment.format = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
-	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	attachments.push_back(depthAttachment);
-
-	VkAttachmentReference2 depthAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	depthAttachmentRef.pNext = nullptr;
-	depthAttachmentRef.attachment = 6u;
-	depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachmentRef.aspectMask = 0u;
-	mrtGeometryBufferRenderPass.depthStencilAttachments.push_back(depthAttachmentRef);
+	// All G-buffer targets are cleared, written by the geometry pass and then sampled by the deferred shading pass
+	const VkImageLayout initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	const VkImageLayout finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(positionImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(normalImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv0ImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv1ImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(color0ImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(materialIndexImageView->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	mrtGeometryBufferRenderPass.subpasses.emplace_back(
 		mrtGeometryBufferRenderPass.inputAttachments,
@@ -2140,40 +1770,13 @@ void MainApp::createMrtGeometryBufferRenderPass()
 		VK_PIPELINE_BIND_POINT_GRAPHICS
 	);
 
-	std::vector<VkSubpassDependency2> dependencies;
-	dependencies.resize(2);
-
-	VkMemoryBarrier2 memoryBarrierForFirstSubpassDependency =
-	{
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-		.srcAccessMask = VK_ACCESS_2_NONE, // We don't have anything that we need to flush
-		.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-		.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-	};
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &memoryBarrierForFirstSubpassDependency;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u; // References the subpass index in the subpasses array
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	VkMemoryBarrier2 memoryBarrierForLastSubpassDependency =
-	{
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-		.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT
-	};
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &memoryBarrierForLastSubpassDependency;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	VkMemoryBarrier2 firstBarrier{};
+	VkMemoryBarrier2 lastBarrier{};
+	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_NONE, // We don't have anything that we need to flush
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
 	mrtGeometryBufferRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, mrtGeometryBufferRenderPass.subpasses, dependencies);
 	setDebugUtilsObjectName(device->getHandle(), mrtGeometryBufferRenderPass.renderPass->getHandle(), "mrtGeometryBufferRenderPass");
@@ -2182,41 +1785,8 @@ void MainApp::createMrtGeometryBufferRenderPass()
 void MainApp::createDeferredShadingRenderPass()
 {
 	std::vector<Attachment> attachments;
-	Attachment outputImageAttachment{}; // outputImage
-	outputImageAttachment.format = outputImageView->getFormat();
-	outputImageAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	outputImageAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	outputImageAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	outputImageAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	outputImageAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	outputImageAttachment.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-	outputImageAttachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-	attachments.push_back(outputImageAttachment);
-
-	VkAttachmentReference2 colorAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	colorAttachmentRef.pNext = nullptr;
-	colorAttachmentRef.attachment = 0u;
-	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	colorAttachmentRef.aspectMask = 0u;
-	deferredShadingRenderPass.colorAttachments.push_back(colorAttachmentRef);
-
-	Attachment depthAttachment{};
-	depthAttachment.format = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
-	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	attachments.push_back(depthAttachment);
-
-	VkAttachmentReference2 depthAttachmentRef{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	depthAttachmentRef.pNext = nullptr;
-	depthAttachmentRef.attachment = 1u;
-	depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depthAttachmentRef.aspectMask = 0u;
-	deferredShadingRenderPass.depthStencilAttachments.push_back(depthAttachmentRef);
+	addAttachment(attachments, deferredShadingRenderPass.colorAttachments, createColorAttachment(outputImageView->getFormat(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, deferredShadingRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	deferredShadingRenderPass.subpasses.emplace_back(
 		deferredShadingRenderPass.inputAttachments,
@@ -2227,41 +1797,14 @@ void MainApp::createDeferredShadingRenderPass()
 		VK_PIPELINE_BIND_POINT_GRAPHICS
 	);
 
-	std::vector<VkSubpassDependency2> dependencies;
-	dependencies.resize(2);
-
-	VkMemoryBarrier2 memoryBarrierForFirstSubpassDependency =
-	{
-	.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-	.pNext = nullptr,
-	.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-	.srcAccessMask = VK_ACCESS_2_NONE, // we don't have anything to flush
-	.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-	.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT // The clear on depth counts as a write operation I believe so we need appropriate access masks
-	};
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &memoryBarrierForFirstSubpassDependency;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u; // References the subpass index in the subpasses array
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	VkMemoryBarrier2 memoryBarrierForLastSubpassDependency =
-	{
-		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
-		.pNext = nullptr,
-		.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-		.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT
-	};
-
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &memoryBarrierForLastSubpassDependency;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	// srcStageMask, dstStageMask, srcAccessMask and dstAccessMask on subpassDependency2 are ignored since we're passing in a memory barrier
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	VkMemoryBarrier2 firstBarrier{};
+	VkMemoryBarrier2 lastBarrier{};
+	// The clear on depth counts as a write operation, so the first dependency also covers the depth read/write masks
+	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_NONE,
+		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
 	deferredShadingRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, deferredShadingRenderPass.subpasses, dependencies);
 	setDebugUtilsObjectName(device->getHandle(), deferredShadingRenderPass.renderPass->getHandle(), "deferredShadingRenderPass");
@@ -2462,100 +2005,10 @@ void MainApp::createDescriptorSetLayouts()
 
 void MainApp::createMainRasterizationPipeline()
 {
-	VertexInputState vertexInputState{};
-	vertexInputState.bindingDescriptions.reserve(1);
-	vertexInputState.attributeDescriptions.reserve(4);
+	std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>("forward_rendering/forward_obj.vert.spv");
+	VkSpecializationInfo vertexSpecializationInfo{};
 
-	VkVertexInputBindingDescription bindingDescription{};
-	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(VertexObj);
-	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	vertexInputState.bindingDescriptions.emplace_back(bindingDescription);
-
-	// Position at location 0
-	VkVertexInputAttributeDescription positionAttributeDescription;
-	positionAttributeDescription.location = 0;
-	positionAttributeDescription.binding = 0;
-	positionAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	positionAttributeDescription.offset = offsetof(VertexObj, position);
-	// Normal at location 1
-	VkVertexInputAttributeDescription normalAttributeDescription;
-	normalAttributeDescription.location = 1;
-	normalAttributeDescription.binding = 0;
-	normalAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	normalAttributeDescription.offset = offsetof(VertexObj, normal);
-	// Color at location 2
-	VkVertexInputAttributeDescription colorAttributeDescription;
-	colorAttributeDescription.location = 2;
-	colorAttributeDescription.binding = 0;
-	colorAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	colorAttributeDescription.offset = offsetof(VertexObj, color);
-	// TexCoord at location 3
-	VkVertexInputAttributeDescription textureCoordinateAttributeDescription;
-	textureCoordinateAttributeDescription.location = 3;
-	textureCoordinateAttributeDescription.binding = 0;
-	textureCoordinateAttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	textureCoordinateAttributeDescription.offset = offsetof(VertexObj, textureCoordinate);
-
-	vertexInputState.attributeDescriptions.emplace_back(positionAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(normalAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(colorAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(textureCoordinateAttributeDescription);
-
-	InputAssemblyState inputAssemblyState{};
-	inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	inputAssemblyState.primitiveRestartEnable = VK_FALSE;
-
-	ViewportState viewportState{};
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(swapchain->getProperties().imageExtent.width), static_cast<float>(swapchain->getProperties().imageExtent.height), 0.0f, 1.0f };
-	viewportState.viewports.emplace_back(viewport);
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = swapchain->getProperties().imageExtent;
-	viewportState.scissors.emplace_back(scissor);
-
-	RasterizationState rasterizationState{};
-	rasterizationState.depthClampEnable = VK_FALSE;
-	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
-	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
-	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rasterizationState.lineWidth = 1.0f;
-	rasterizationState.depthBiasEnable = VK_FALSE;
-
-	MultisampleState multisampleState{};
-	multisampleState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	multisampleState.sampleShadingEnable = VK_FALSE;
-
-	DepthStencilState depthStencilState{};
-	depthStencilState.depthTestEnable = VK_TRUE;
-	depthStencilState.depthWriteEnable = VK_TRUE;
-	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
-	depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
-	depthStencilState.depthBoundsTestEnable = VK_FALSE;
-	depthStencilState.stencilTestEnable = VK_FALSE;
-
-	ColorBlendAttachmentState colorBlendAttachmentState{};
-	colorBlendAttachmentState.blendEnable = VK_FALSE;
-
-	ColorBlendState colorBlendState{};
-	colorBlendState.logicOpEnable = VK_FALSE;
-	colorBlendState.logicOp = VK_LOGIC_OP_COPY;
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for output image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for velocity image
-	colorBlendState.blendConstants[0] = 0.0f;
-	colorBlendState.blendConstants[1] = 0.0f;
-	colorBlendState.blendConstants[2] = 0.0f;
-	colorBlendState.blendConstants[3] = 0.0f;
-
-	std::vector<VkDynamicState> dynamicStates;
-
-	std::shared_ptr<ShaderSource> mainVertexShader = std::make_shared<ShaderSource>("forward_rendering/forward_obj.vert.spv");
-	VkSpecializationInfo mainVertexShaderSpecializationInfo;
-	mainVertexShaderSpecializationInfo.mapEntryCount = 0;
-	mainVertexShaderSpecializationInfo.dataSize = 0;
-
-	std::shared_ptr<ShaderSource> mainFragmentShader = std::make_shared<ShaderSource>("forward_rendering/forward_obj.frag.spv");
+	std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>("forward_rendering/forward_obj.frag.spv");
 	struct SpecializationData
 	{
 		uint32_t maxLightCount;
@@ -2567,7 +2020,7 @@ void MainApp::createMainRasterizationPipeline()
 	};
 	specializationData.maxLightCount = maxLightCount;
 
-	VkSpecializationInfo mainFragmentShaderSpecializationInfo =
+	VkSpecializationInfo fragmentSpecializationInfo =
 	{
 		to_u32(entries.size()),
 		entries.data(),
@@ -2576,155 +2029,38 @@ void MainApp::createMainRasterizationPipeline()
 	};
 
 	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, mainVertexShaderSpecializationInfo, mainVertexShader);
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, mainFragmentShaderSpecializationInfo, mainFragmentShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
 
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+	const std::vector<VkDescriptorSetLayout> descriptorSetLayouts{
 		globalDescriptorSetLayout->getHandle(),
 		objectDescriptorSetLayout->getHandle(),
 		textureDescriptorSetLayout->getHandle(),
 		taaDescriptorSetLayout->getHandle()
 	};
 
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange taaPushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(TaaPushConstants) };
-	pushConstantRangeHandles.push_back(taaPushConstantRange);
-	VkPushConstantRange rasterizationPushConstantRange{ VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(TaaPushConstants), sizeof(RasterizationPushConstants) };
-	pushConstantRangeHandles.push_back(rasterizationPushConstantRange);
+	const std::vector<VkPushConstantRange> pushConstantRanges{
+		{ VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(TaaPushConstants) },
+		{ VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(TaaPushConstants), sizeof(RasterizationPushConstants) }
+	};
 
-	std::unique_ptr<GraphicsPipelineState> mainRasterizationPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+	pipelines.offscreen = createGraphicsPipeline(
+		*device,
 		*mainRenderPass.renderPass,
-		vertexInputState,
-		inputAssemblyState,
-		viewportState,
-		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> mainRasterizationPipeline = std::make_unique<GraphicsPipeline>(*device, *mainRasterizationPipelineState, nullptr);
-
-	pipelines.offscreen.pipelineState = std::move(mainRasterizationPipelineState);
-	pipelines.offscreen.pipeline = std::move(mainRasterizationPipeline);
+		shaderModules,
+		descriptorSetLayouts,
+		pushConstantRanges,
+		createObjVertexInputState(true),
+		createViewportState(swapchain->getProperties().imageExtent),
+		createRasterizationState(VK_CULL_MODE_BACK_BIT),
+		createDepthStencilState(true),
+		createColorBlendState(2u));
 }
 
 void MainApp::createPbrRasterizationPipeline()
 {
-	VertexInputState vertexInputState{};
-	vertexInputState.bindingDescriptions.reserve(1);
-	vertexInputState.attributeDescriptions.reserve(7);
-
-	VkVertexInputBindingDescription bindingDescription{};
-	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vulkr::gltf::SceneAsset::Vertex);
-	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	vertexInputState.bindingDescriptions.emplace_back(bindingDescription);
-
-	// Position at location 0
-	VkVertexInputAttributeDescription positionAttributeDescription;
-	positionAttributeDescription.location = 0;
-	positionAttributeDescription.binding = 0;
-	positionAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	positionAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, pos);
-	// Normal at location 1
-	VkVertexInputAttributeDescription normalAttributeDescription;
-	normalAttributeDescription.location = 1;
-	normalAttributeDescription.binding = 0;
-	normalAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	normalAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, normal);
-	// uv0 at location 2
-	VkVertexInputAttributeDescription uv0AttributeDescription;
-	uv0AttributeDescription.location = 2;
-	uv0AttributeDescription.binding = 0;
-	uv0AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv0);
-	// uv1 at location 3
-	VkVertexInputAttributeDescription uv1AttributeDescription;
-	uv1AttributeDescription.location = 3;
-	uv1AttributeDescription.binding = 0;
-	uv1AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv1AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv1);
-	// joint0 at location 4
-	VkVertexInputAttributeDescription joint0AttributeDescription;
-	joint0AttributeDescription.location = 4;
-	joint0AttributeDescription.binding = 0;
-	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
-	joint0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, joint0);
-	// weight0 at location 5
-	VkVertexInputAttributeDescription weight0AttributeDescription;
-	weight0AttributeDescription.location = 5;
-	weight0AttributeDescription.binding = 0;
-	weight0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	weight0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, weight0);
-	// color at location 6
-	VkVertexInputAttributeDescription colorAttributeDescription;
-	colorAttributeDescription.location = 6;
-	colorAttributeDescription.binding = 0;
-	colorAttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	colorAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, color);
-
-	vertexInputState.attributeDescriptions.emplace_back(positionAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(normalAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(uv0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(uv1AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(joint0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(weight0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(colorAttributeDescription);
-
-	InputAssemblyState inputAssemblyState{};
-	inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	inputAssemblyState.primitiveRestartEnable = VK_FALSE;
-
-	ViewportState viewportState{};
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(swapchain->getProperties().imageExtent.width), static_cast<float>(swapchain->getProperties().imageExtent.height), 0.0f, 1.0f };
-	viewportState.viewports.emplace_back(viewport);
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = swapchain->getProperties().imageExtent;
-	viewportState.scissors.emplace_back(scissor);
-
-	RasterizationState rasterizationState{};
-	rasterizationState.depthClampEnable = VK_FALSE;
-	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
-	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
-	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rasterizationState.lineWidth = 1.0f;
-	rasterizationState.depthBiasEnable = VK_FALSE;
-
-	MultisampleState multisampleState{};
-	multisampleState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	multisampleState.sampleShadingEnable = VK_FALSE;
-
-	DepthStencilState depthStencilState{};
-	depthStencilState.depthTestEnable = VK_TRUE;
-	depthStencilState.depthWriteEnable = VK_TRUE;
-	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
-	depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
-	depthStencilState.depthBoundsTestEnable = VK_FALSE;
-	depthStencilState.stencilTestEnable = VK_FALSE;
-
-	ColorBlendAttachmentState colorBlendAttachmentState{};
-	colorBlendAttachmentState.blendEnable = VK_FALSE;
-
-	ColorBlendState colorBlendState{};
-	colorBlendState.logicOpEnable = VK_FALSE;
-	colorBlendState.logicOp = VK_LOGIC_OP_COPY;
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for output image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for velocity image
-	colorBlendState.blendConstants[0] = 0.0f;
-	colorBlendState.blendConstants[1] = 0.0f;
-	colorBlendState.blendConstants[2] = 0.0f;
-	colorBlendState.blendConstants[3] = 0.0f;
-
-	std::vector<VkDynamicState> dynamicStates;
-
 	std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>("forward_rendering/forward_gltf.vert.spv");
-	VkSpecializationInfo vertexShaderSpecializationInfo;
-	vertexShaderSpecializationInfo.mapEntryCount = 0;
-	vertexShaderSpecializationInfo.dataSize = 0;
+	VkSpecializationInfo vertexSpecializationInfo{};
 
 	std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>("forward_rendering/forward_gltf.frag.spv");
 	struct SpecializationData
@@ -2738,7 +2074,7 @@ void MainApp::createPbrRasterizationPipeline()
 	};
 	specializationData.maxLightCount = maxLightCount;
 
-	VkSpecializationInfo fragmentShaderSpecializationInfo =
+	VkSpecializationInfo fragmentSpecializationInfo =
 	{
 		to_u32(entries.size()),
 		entries.data(),
@@ -2750,10 +2086,10 @@ void MainApp::createPbrRasterizationPipeline()
 	const auto createPbrPipeline = [&](VkCullModeFlags cullMode) -> PipelineData
 	{
 		std::vector<ShaderModule> shaderModules;
-		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
-		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
 
-		std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+		const std::vector<VkDescriptorSetLayout> descriptorSetLayouts{
 			globalDescriptorSetLayout->getHandle(),
 			objectDescriptorSetLayout->getHandle(),
 			gltfMaterialSamplersDescriptorSetLayout->getHandle(),
@@ -2761,29 +2097,22 @@ void MainApp::createPbrRasterizationPipeline()
 			gltfMaterialDescriptorSetLayout->getHandle()
 		};
 
-		std::vector<VkPushConstantRange> pushConstantRangeHandles;
 		// The vertex shader reads the jitter from the same block as the fragment shader's material data
-		VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GltfPushConstants) };
-		pushConstantRangeHandles.push_back(pushConstantRange);
+		const std::vector<VkPushConstantRange> pushConstantRanges{
+			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GltfPushConstants) }
+		};
 
-		RasterizationState variantRasterizationState = rasterizationState;
-		variantRasterizationState.cullMode = cullMode;
-
-		std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
-			std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+		return createGraphicsPipeline(
+			*device,
 			*mainRenderPass.renderPass,
-			vertexInputState,
-			inputAssemblyState,
-			viewportState,
-			variantRasterizationState,
-			multisampleState,
-			depthStencilState,
-			colorBlendState,
-			dynamicStates
-		);
-		std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(*device, *pipelineState, nullptr);
-
-		return PipelineData{ std::move(pipeline), std::move(pipelineState) };
+			shaderModules,
+			descriptorSetLayouts,
+			pushConstantRanges,
+			createGltfVertexInputState(),
+			createViewportState(swapchain->getProperties().imageExtent),
+			createRasterizationState(cullMode),
+			createDepthStencilState(true),
+			createColorBlendState(2u));
 	};
 
 	pipelines.pbr = createPbrPipeline(VK_CULL_MODE_BACK_BIT);
@@ -2792,123 +2121,8 @@ void MainApp::createPbrRasterizationPipeline()
 
 void MainApp::createMrtGeometryBufferPipeline()
 {
-	VertexInputState vertexInputState{};
-	vertexInputState.bindingDescriptions.reserve(1);
-	vertexInputState.attributeDescriptions.reserve(7);
-
-	VkVertexInputBindingDescription bindingDescription{};
-	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vulkr::gltf::SceneAsset::Vertex);
-	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	vertexInputState.bindingDescriptions.emplace_back(bindingDescription);
-
-	// Position at location 0
-	VkVertexInputAttributeDescription positionAttributeDescription;
-	positionAttributeDescription.location = 0;
-	positionAttributeDescription.binding = 0;
-	positionAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	positionAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, pos);
-	// Normal at location 1
-	VkVertexInputAttributeDescription normalAttributeDescription;
-	normalAttributeDescription.location = 1;
-	normalAttributeDescription.binding = 0;
-	normalAttributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-	normalAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, normal);
-	// uv0 at location 2
-	VkVertexInputAttributeDescription uv0AttributeDescription;
-	uv0AttributeDescription.location = 2;
-	uv0AttributeDescription.binding = 0;
-	uv0AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv0);
-	// uv1 at location 3
-	VkVertexInputAttributeDescription uv1AttributeDescription;
-	uv1AttributeDescription.location = 3;
-	uv1AttributeDescription.binding = 0;
-	uv1AttributeDescription.format = VK_FORMAT_R32G32_SFLOAT;
-	uv1AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, uv1);
-	// joint0 at location 4
-	VkVertexInputAttributeDescription joint0AttributeDescription;
-	joint0AttributeDescription.location = 4;
-	joint0AttributeDescription.binding = 0;
-	joint0AttributeDescription.format = VK_FORMAT_R32G32B32A32_UINT;
-	joint0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, joint0);
-	// weight0 at location 5
-	VkVertexInputAttributeDescription weight0AttributeDescription;
-	weight0AttributeDescription.location = 5;
-	weight0AttributeDescription.binding = 0;
-	weight0AttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	weight0AttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, weight0);
-	// color at location 6
-	VkVertexInputAttributeDescription colorAttributeDescription;
-	colorAttributeDescription.location = 6;
-	colorAttributeDescription.binding = 0;
-	colorAttributeDescription.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-	colorAttributeDescription.offset = offsetof(vulkr::gltf::SceneAsset::Vertex, color);
-
-	vertexInputState.attributeDescriptions.emplace_back(positionAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(normalAttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(uv0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(uv1AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(joint0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(weight0AttributeDescription);
-	vertexInputState.attributeDescriptions.emplace_back(colorAttributeDescription);
-
-	InputAssemblyState inputAssemblyState{};
-	inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	inputAssemblyState.primitiveRestartEnable = VK_FALSE;
-
-	ViewportState viewportState{};
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(swapchain->getProperties().imageExtent.width), static_cast<float>(swapchain->getProperties().imageExtent.height), 0.0f, 1.0f };
-	viewportState.viewports.emplace_back(viewport);
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = swapchain->getProperties().imageExtent;
-	viewportState.scissors.emplace_back(scissor);
-
-	RasterizationState rasterizationState{};
-	rasterizationState.depthClampEnable = VK_FALSE;
-	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
-	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT; // Match the forward path; single-sided glTF materials must not render their back faces
-	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rasterizationState.lineWidth = 1.0f;
-	rasterizationState.depthBiasEnable = VK_FALSE;
-
-	MultisampleState multisampleState{};
-	multisampleState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	multisampleState.sampleShadingEnable = VK_FALSE;
-
-	DepthStencilState depthStencilState{};
-	depthStencilState.depthTestEnable = VK_TRUE;
-	depthStencilState.depthWriteEnable = VK_TRUE;
-	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
-	depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
-	depthStencilState.depthBoundsTestEnable = VK_FALSE;
-	depthStencilState.stencilTestEnable = VK_FALSE;
-
-	ColorBlendAttachmentState colorBlendAttachmentState{};
-	colorBlendAttachmentState.blendEnable = VK_FALSE;
-
-	ColorBlendState colorBlendState{};
-	colorBlendState.logicOpEnable = VK_FALSE;
-	colorBlendState.logicOp = VK_LOGIC_OP_COPY;
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for position image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for normal image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for uv0 image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for uv1 image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for color0 image
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for materialIndex image
-	colorBlendState.blendConstants[0] = 0.0f;
-	colorBlendState.blendConstants[1] = 0.0f;
-	colorBlendState.blendConstants[2] = 0.0f;
-	colorBlendState.blendConstants[3] = 0.0f;
-
-	std::vector<VkDynamicState> dynamicStates;
-
 	std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBuffer.vert.spv");
-	VkSpecializationInfo vertexShaderSpecializationInfo;
-	vertexShaderSpecializationInfo.mapEntryCount = 0;
-	vertexShaderSpecializationInfo.dataSize = 0;
+	VkSpecializationInfo vertexSpecializationInfo{};
 
 	// The variants share vertex input, depth/stencil, color blend and push constants. Two things vary:
 	// - alphaTest adds the per-material sampler set at set 3 and the ALPHA_TEST fragment shader whose alpha-cutoff
@@ -2918,44 +2132,37 @@ void MainApp::createMrtGeometryBufferPipeline()
 	const auto createMrtGeometryBufferPipeline = [&](const char *fragmentShaderPath, bool alphaTest, VkCullModeFlags cullMode) -> PipelineData
 	{
 		std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>(fragmentShaderPath);
-		VkSpecializationInfo fragmentShaderSpecializationInfo{};
+		VkSpecializationInfo fragmentSpecializationInfo{};
 
 		std::vector<ShaderModule> shaderModules;
-		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
-		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+		shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
 
-		std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+		std::vector<VkDescriptorSetLayout> descriptorSetLayouts{
 			globalDescriptorSetLayout->getHandle(),
 			objectDescriptorSetLayout->getHandle(),
 			gltfNodeDescriptorSetLayout->getHandle()
 		};
 		if (alphaTest)
 		{
-			descriptorSetLayoutHandles.push_back(gltfMaterialSamplersDescriptorSetLayout->getHandle());
+			descriptorSetLayouts.push_back(gltfMaterialSamplersDescriptorSetLayout->getHandle());
 		}
 
-		std::vector<VkPushConstantRange> pushConstantRangeHandles;
-		VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) };
-		pushConstantRangeHandles.push_back(pushConstantRange);
+		const std::vector<VkPushConstantRange> pushConstantRanges{
+			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) }
+		};
 
-		RasterizationState variantRasterizationState = rasterizationState;
-		variantRasterizationState.cullMode = cullMode;
-
-		std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
-			std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+		return createGraphicsPipeline(
+			*device,
 			*mrtGeometryBufferRenderPass.renderPass,
-			vertexInputState,
-			inputAssemblyState,
-			viewportState,
-			variantRasterizationState,
-			multisampleState,
-			depthStencilState,
-			colorBlendState,
-			dynamicStates
-		);
-		std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(*device, *pipelineState, nullptr);
-
-		return PipelineData{ std::move(pipeline), std::move(pipelineState) };
+			shaderModules,
+			descriptorSetLayouts,
+			pushConstantRanges,
+			createGltfVertexInputState(),
+			createViewportState(swapchain->getProperties().imageExtent),
+			createRasterizationState(cullMode),
+			createDepthStencilState(true),
+			createColorBlendState(6u));
 	};
 
 	pipelines.mrtGeometryBuffer = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false, VK_CULL_MODE_BACK_BIT);
@@ -2965,20 +2172,6 @@ void MainApp::createMrtGeometryBufferPipeline()
 
 	// OBJ geometry shares the G-buffer render pass, attachments and raster state, but uses the OBJ vertex layout
 	// (position, normal, UV) and resolves per-triangle material indices through the instance's buffer address.
-	VertexInputState objVertexInputState{};
-	VkVertexInputBindingDescription objBindingDescription{};
-	objBindingDescription.binding = 0u;
-	objBindingDescription.stride = sizeof(VertexObj);
-	objBindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	objVertexInputState.bindingDescriptions.emplace_back(objBindingDescription);
-
-	VkVertexInputAttributeDescription objPositionAttributeDescription{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) };
-	VkVertexInputAttributeDescription objNormalAttributeDescription{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, normal) };
-	VkVertexInputAttributeDescription objUVAttributeDescription{ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(VertexObj, textureCoordinate) };
-	objVertexInputState.attributeDescriptions.emplace_back(objPositionAttributeDescription);
-	objVertexInputState.attributeDescriptions.emplace_back(objNormalAttributeDescription);
-	objVertexInputState.attributeDescriptions.emplace_back(objUVAttributeDescription);
-
 	std::shared_ptr<ShaderSource> objVertexShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBufferObj.vert.spv");
 	std::shared_ptr<ShaderSource> objFragmentShader = std::make_shared<ShaderSource>("deferred_rendering/mrtGeometryBufferObj.frag.spv");
 	VkSpecializationInfo objVertexSpecializationInfo{};
@@ -2988,88 +2181,32 @@ void MainApp::createMrtGeometryBufferPipeline()
 	objShaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, objVertexSpecializationInfo, objVertexShader);
 	objShaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, objFragmentSpecializationInfo, objFragmentShader);
 
-	std::vector<VkDescriptorSetLayout> objDescriptorSetLayoutHandles{
+	const std::vector<VkDescriptorSetLayout> objDescriptorSetLayouts{
 		globalDescriptorSetLayout->getHandle(),
 		objectDescriptorSetLayout->getHandle()
 	};
 
-	std::vector<VkPushConstantRange> objPushConstantRangeHandles;
-	VkPushConstantRange objPushConstantRange{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferObjPushConstants) };
-	objPushConstantRangeHandles.push_back(objPushConstantRange);
+	const std::vector<VkPushConstantRange> objPushConstantRanges{
+		{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferObjPushConstants) }
+	};
 
-	std::unique_ptr<GraphicsPipelineState> objPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, objShaderModules, objDescriptorSetLayoutHandles, objPushConstantRangeHandles),
+	pipelines.mrtGeometryBufferObj = createGraphicsPipeline(
+		*device,
 		*mrtGeometryBufferRenderPass.renderPass,
-		objVertexInputState,
-		inputAssemblyState,
-		viewportState,
-		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> objPipeline = std::make_unique<GraphicsPipeline>(*device, *objPipelineState, nullptr);
-	pipelines.mrtGeometryBufferObj.pipelineState = std::move(objPipelineState);
-	pipelines.mrtGeometryBufferObj.pipeline = std::move(objPipeline);
+		objShaderModules,
+		objDescriptorSetLayouts,
+		objPushConstantRanges,
+		createObjVertexInputState(false),
+		createViewportState(swapchain->getProperties().imageExtent),
+		createRasterizationState(VK_CULL_MODE_BACK_BIT),
+		createDepthStencilState(true),
+		createColorBlendState(6u));
 }
-
-
 void MainApp::createDeferredShadingPipeline()
 {
-	VertexInputState vertexInputState{}; // No vertex inputs
-
-	InputAssemblyState inputAssemblyState{};
-	inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	inputAssemblyState.primitiveRestartEnable = VK_FALSE;
-
-	ViewportState viewportState{};
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(swapchain->getProperties().imageExtent.width), static_cast<float>(swapchain->getProperties().imageExtent.height), 0.0f, 1.0f };
-	viewportState.viewports.emplace_back(viewport);
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = swapchain->getProperties().imageExtent;
-	viewportState.scissors.emplace_back(scissor);
-
-	RasterizationState rasterizationState{};
-	rasterizationState.depthClampEnable = VK_FALSE;
-	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
-	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_FRONT_BIT;
-	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rasterizationState.lineWidth = 1.0f;
-	rasterizationState.depthBiasEnable = VK_FALSE;
-
-	MultisampleState multisampleState{};
-	multisampleState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	multisampleState.sampleShadingEnable = VK_FALSE;
-
-	DepthStencilState depthStencilState{};
-	depthStencilState.depthTestEnable = VK_TRUE;
-	depthStencilState.depthWriteEnable = VK_TRUE;
-	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
-	depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
-	depthStencilState.depthBoundsTestEnable = VK_FALSE;
-	depthStencilState.stencilTestEnable = VK_FALSE;
-
-	ColorBlendAttachmentState colorBlendAttachmentState{};
-	colorBlendAttachmentState.blendEnable = VK_FALSE;
-
-	ColorBlendState colorBlendState{};
-	colorBlendState.logicOpEnable = VK_FALSE;
-	colorBlendState.logicOp = VK_LOGIC_OP_COPY;
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState); // No blending for the output image
-	colorBlendState.blendConstants[0] = 0.0f;
-	colorBlendState.blendConstants[1] = 0.0f;
-	colorBlendState.blendConstants[2] = 0.0f;
-	colorBlendState.blendConstants[3] = 0.0f;
-
-	std::vector<VkDynamicState> dynamicStates;
-
+	// Fullscreen triangle; the vertex shader derives its positions from gl_VertexIndex, so there is no vertex input
 	std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>("deferred_rendering/deferredShading.vert.spv");
-	VkSpecializationInfo vertexShaderSpecializationInfo;
-	vertexShaderSpecializationInfo.mapEntryCount = 0u;
-	vertexShaderSpecializationInfo.dataSize = 0ull;
+	VkSpecializationInfo vertexSpecializationInfo{};
 
 	std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>("deferred_rendering/deferredShading.frag.spv");
 	struct SpecializationData
@@ -3084,9 +2221,9 @@ void MainApp::createDeferredShadingPipeline()
 		}
 	};
 	specializationData.maxLightCount = maxLightCount;
-	specializationData.totalMaterialCount = allGltfMaterials.size();
+	specializationData.totalMaterialCount = to_u32(allGltfMaterials.size());
 
-	VkSpecializationInfo fragmentShaderSpecializationInfo =
+	VkSpecializationInfo fragmentSpecializationInfo =
 	{
 		to_u32(entries.size()),
 		entries.data(),
@@ -3095,166 +2232,67 @@ void MainApp::createDeferredShadingPipeline()
 	};
 
 	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexShaderSpecializationInfo, vertexShader);
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShaderSpecializationInfo, fragmentShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
 
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{
+	const std::vector<VkDescriptorSetLayout> descriptorSetLayouts{
 		globalDescriptorSetLayout->getHandle(),
 		geometryBufferDescriptorSetLayout->getHandle(),
 		allGltfMaterialSamplersDescriptorSetLayout->getHandle(),
 		gltfMaterialDescriptorSetLayout->getHandle()
 	};
 
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange pushConstantRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DeferredShadingPushConstants) };
-	pushConstantRangeHandles.push_back(pushConstantRange);
+	const std::vector<VkPushConstantRange> pushConstantRanges{
+		{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DeferredShadingPushConstants) }
+	};
 
-	std::unique_ptr<GraphicsPipelineState> deferredShadingPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+	pipelines.deferredShading = createGraphicsPipeline(
+		*device,
 		*deferredShadingRenderPass.renderPass,
-		vertexInputState,
-		inputAssemblyState,
-		viewportState,
-		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> deferredShadingPipeline = std::make_unique<GraphicsPipeline>(*device, *deferredShadingPipelineState, nullptr);
-
-	pipelines.deferredShading.pipelineState = std::move(deferredShadingPipelineState);
-	pipelines.deferredShading.pipeline = std::move(deferredShadingPipeline);
+		shaderModules,
+		descriptorSetLayouts,
+		pushConstantRanges,
+		VertexInputState{},
+		createViewportState(swapchain->getProperties().imageExtent),
+		createRasterizationState(VK_CULL_MODE_FRONT_BIT),
+		createDepthStencilState(true),
+		createColorBlendState(1u));
 }
-
 void MainApp::createPostProcessingPipeline()
 {
 	// Fullscreen triangle; the vertex shader derives its positions from gl_VertexIndex, so there is no vertex input
-	VertexInputState vertexInputState{};
+	std::shared_ptr<ShaderSource> vertexShader = std::make_shared<ShaderSource>("post_processing/postProcess.vert.spv");
+	VkSpecializationInfo vertexSpecializationInfo{};
 
-	InputAssemblyState inputAssemblyState{};
-	inputAssemblyState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	inputAssemblyState.primitiveRestartEnable = VK_FALSE;
-
-	ViewportState viewportState{};
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(swapchain->getProperties().imageExtent.width), static_cast<float>(swapchain->getProperties().imageExtent.height), 0.0f, 1.0f };
-	viewportState.viewports.emplace_back(viewport);
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = swapchain->getProperties().imageExtent;
-	viewportState.scissors.emplace_back(scissor);
-
-	RasterizationState rasterizationState{};
-	rasterizationState.depthClampEnable = VK_FALSE;
-	rasterizationState.rasterizerDiscardEnable = VK_FALSE;
-	rasterizationState.polygonMode = VK_POLYGON_MODE_FILL;
-	rasterizationState.cullMode = VK_CULL_MODE_NONE; // The winding of the fullscreen triangle is irrelevant
-	rasterizationState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rasterizationState.lineWidth = 1.0f;
-	rasterizationState.depthBiasEnable = VK_FALSE;
-
-	MultisampleState multisampleState{};
-	multisampleState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	multisampleState.sampleShadingEnable = VK_FALSE;
-
-	// The post process render pass does not have a depth attachment
-	DepthStencilState depthStencilState{};
-	depthStencilState.depthTestEnable = VK_FALSE;
-	depthStencilState.depthWriteEnable = VK_FALSE;
-	depthStencilState.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-	depthStencilState.depthBoundsTestEnable = VK_FALSE;
-	depthStencilState.stencilTestEnable = VK_FALSE;
-
-	// The resolve shader computes the blend between the current frame and the history itself
-	ColorBlendAttachmentState colorBlendAttachmentState{};
-	colorBlendAttachmentState.blendEnable = VK_FALSE;
-	colorBlendAttachmentState.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-
-	ColorBlendState colorBlendState{};
-	colorBlendState.logicOpEnable = VK_FALSE;
-	colorBlendState.logicOp = VK_LOGIC_OP_COPY;
-	colorBlendState.attachments.emplace_back(colorBlendAttachmentState);
-
-	std::vector<VkDynamicState> dynamicStates;
-
-	std::shared_ptr<ShaderSource> postProcessVertexShader = std::make_shared<ShaderSource>("post_processing/postProcess.vert.spv");
-	VkSpecializationInfo postProcessVertexShaderSpecializationInfo;
-	postProcessVertexShaderSpecializationInfo.mapEntryCount = 0;
-	postProcessVertexShaderSpecializationInfo.dataSize = 0;
-	std::shared_ptr<ShaderSource> postProcessFragmentShader = std::make_shared<ShaderSource>("post_processing/postProcess.frag.spv");
-	VkSpecializationInfo postProcessFragmentShaderSpecializationInfo;
-	postProcessFragmentShaderSpecializationInfo.mapEntryCount = 0;
-	postProcessFragmentShaderSpecializationInfo.dataSize = 0;
+	std::shared_ptr<ShaderSource> fragmentShader = std::make_shared<ShaderSource>("post_processing/postProcess.frag.spv");
+	VkSpecializationInfo fragmentSpecializationInfo{};
 
 	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, postProcessVertexShaderSpecializationInfo, postProcessVertexShader);
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, postProcessFragmentShaderSpecializationInfo, postProcessFragmentShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_VERTEX_BIT, vertexSpecializationInfo, vertexShader);
+	shaderModules.emplace_back(*device, VK_SHADER_STAGE_FRAGMENT_BIT, fragmentSpecializationInfo, fragmentShader);
 
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{ postProcessingDescriptorSetLayout->getHandle() };
+	const std::vector<VkDescriptorSetLayout> descriptorSetLayouts{ postProcessingDescriptorSetLayout->getHandle() };
 
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange postProcessPushConstantRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PostProcessPushConstants) };
-	pushConstantRangeHandles.push_back(postProcessPushConstantRange);
+	const std::vector<VkPushConstantRange> pushConstantRanges{
+		{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PostProcessPushConstants) }
+	};
 
-	std::unique_ptr<GraphicsPipelineState> postProcessingPipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles),
+	// The post process render pass does not have a depth attachment, and the resolve shader computes the blend
+	// between the current frame and the history itself.
+	RasterizationState rasterizationState = createRasterizationState(VK_CULL_MODE_NONE); // The winding of the fullscreen triangle is irrelevant
+
+	pipelines.postProcess = createGraphicsPipeline(
+		*device,
 		*postRenderPass.renderPass,
-		vertexInputState,
-		inputAssemblyState,
-		viewportState,
+		shaderModules,
+		descriptorSetLayouts,
+		pushConstantRanges,
+		VertexInputState{},
+		createViewportState(swapchain->getProperties().imageExtent),
 		rasterizationState,
-		multisampleState,
-		depthStencilState,
-		colorBlendState,
-		dynamicStates
-	);
-	std::unique_ptr<GraphicsPipeline> postProcessingPipeline = std::make_unique<GraphicsPipeline>(*device, *postProcessingPipelineState, nullptr);
-
-	pipelines.postProcess.pipelineState = std::move(postProcessingPipelineState);
-	pipelines.postProcess.pipeline = std::move(postProcessingPipeline);
+		createDepthStencilState(false),
+		createColorBlendState(1u));
 }
-
-void MainApp::createModelAnimationComputePipeline()
-{
-	std::shared_ptr<ShaderSource> computeShader = std::make_shared<ShaderSource>("animate.comp.spv");
-
-	struct SpecializationData
-	{
-		uint32_t workGroupSize;
-	} specializationData;
-	const std::array<VkSpecializationMapEntry, 1> entries{
-		{
-			{ 0u, to_u32(0 * sizeof(uint32_t)),  sizeof(uint32_t) }
-		}
-	};
-	specializationData.workGroupSize = m_workGroupSize;
-
-	VkSpecializationInfo specializationInfo =
-	{
-		to_u32(entries.size()),
-		entries.data(),
-		to_u32(sizeof(SpecializationData)),
-		&specializationData
-	};
-
-	std::vector<ShaderModule> shaderModules;
-	shaderModules.emplace_back(*device, VK_SHADER_STAGE_COMPUTE_BIT, specializationInfo, computeShader);
-
-	std::vector<VkDescriptorSetLayout> descriptorSetLayoutHandles{ objectDescriptorSetLayout->getHandle() };
-
-	std::vector<VkPushConstantRange> pushConstantRangeHandles;
-	VkPushConstantRange computePushConstantRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ComputePushConstants) };
-	pushConstantRangeHandles.push_back(computePushConstantRange);
-
-	std::unique_ptr<ComputePipelineState> computePipelineState = std::make_unique<ComputePipelineState>(
-		std::make_unique<PipelineLayout>(*device, shaderModules, descriptorSetLayoutHandles, pushConstantRangeHandles)
-	);
-	std::unique_ptr<ComputePipeline> computePipeline = std::make_unique<ComputePipeline>(*device, *computePipelineState, nullptr);
-
-	pipelines.computeModelAnimation.pipelineState = std::move(computePipelineState);
-	pipelines.computeModelAnimation.pipeline = std::move(computePipeline);
-}
-
 void MainApp::createParticleCalculateComputePipeline()
 {
 	std::shared_ptr<ShaderSource> computeShader = std::make_shared<ShaderSource>("particle_system/particleCalculate.comp.spv");
@@ -3411,33 +2449,6 @@ void MainApp::createCommandPools()
 		frameData.commandPools[i] = std::make_unique<CommandPool>(*device, m_graphicsQueue->getFamilyIndex(), VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
 		setDebugUtilsObjectName(device->getHandle(), frameData.commandPools[i]->getHandle(), "commandPool for frame #" + std::to_string(i));
 	}
-
-	for (uint8_t i = 0; i < std::thread::hardware_concurrency(); ++i)
-	{
-		initCommandPoolIds.push(i);
-		initCommandPools.push_back(std::make_unique<CommandPool>(*device, m_graphicsQueue->getFamilyIndex(), VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
-		setDebugUtilsObjectName(device->getHandle(), initCommandPools[i]->getHandle(), "initCommandPool #" + std::to_string(i));
-	}
-}
-
-uint8_t MainApp::getInitCommandPoolId()
-{
-	std::unique_lock<std::mutex> lock(commandPoolMutex);
-	commandPoolCv.wait(lock, [this]()
-		{
-			return !initCommandPoolIds.empty();
-		});
-
-	uint8_t id = initCommandPoolIds.front();
-	initCommandPoolIds.pop();
-	lock.release();
-	commandPoolCv.notify_one();
-	return id;
-}
-void MainApp::returnInitCommandPool(uint8_t commandPoolId)
-{
-	std::unique_lock<std::mutex> lock(commandPoolMutex);
-	initCommandPoolIds.push(commandPoolId);
 }
 
 void MainApp::createCommandBuffers()
@@ -3458,42 +2469,6 @@ void MainApp::createCommandBuffers()
 		frameData.commandBuffers[i][3] = std::make_unique<CommandBuffer>(*frameData.commandPools[i], VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 		setDebugUtilsObjectName(device->getHandle(), frameData.commandBuffers[i][3]->getHandle(), "geometry buffer pass commandBuffer for frame #" + std::to_string(i));
 	}
-}
-
-void MainApp::copyBufferToImage(const Buffer &srcBuffer, const Image &dstImage, uint32_t width, uint32_t height)
-{
-	VkBufferImageCopy region{};
-	region.bufferOffset = 0ull;
-	region.bufferRowLength = 0u;
-	region.bufferImageHeight = 0u;
-	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	region.imageSubresource.mipLevel = 0u;
-	region.imageSubresource.baseArrayLayer = 0u;
-	region.imageSubresource.layerCount = 1u;
-	region.imageOffset = { 0, 0, 0 };
-	region.imageExtent = { width, height, 1u };
-
-	std::unique_ptr<CommandBuffer> commandBuffer = std::make_unique<CommandBuffer>(*frameData.commandPools[currentFrame], VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-	commandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
-	vkCmdCopyBufferToImage(commandBuffer->getHandle(), srcBuffer.getHandle(), dstImage.getHandle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
-	commandBuffer->end();
-
-	VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	commandBufferSubmitInfo.pNext = nullptr;
-	commandBufferSubmitInfo.commandBuffer = commandBuffer->getHandle();
-	commandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	submitInfo.pNext = nullptr;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
-	submitInfo.commandBufferInfoCount = 1u;
-	submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
-
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
 }
 
 void MainApp::createDepthResources()
@@ -3528,8 +2503,8 @@ std::unique_ptr<Image> MainApp::createTextureImage(const std::string &filename)
 	VmaAllocationCreateInfo memoryInfo{};
 	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
 
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-	stagingBuffer->update(pixels, static_cast<size_t>(imageSize));
+	Buffer stagingBuffer{ *device, bufferInfo, memoryInfo };
+	stagingBuffer.update(pixels, static_cast<size_t>(imageSize));
 
 	stbi_image_free(pixels);
 
@@ -3537,299 +2512,82 @@ std::unique_ptr<Image> MainApp::createTextureImage(const std::string &filename)
 	VkExtent3D extent{ to_u32(texWidth), to_u32(texHeight), 1u };
 	std::unique_ptr<Image> textureImage = std::make_unique<Image>(*device, VK_FORMAT_R8G8B8A8_SRGB, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VMA_MEMORY_USAGE_GPU_ONLY /* default values for remaining params */);
 
-	// Transition the texture image to be prepared as a destination target
-	VkImageSubresourceRange subresourceRange = {};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = 0u;
-	subresourceRange.levelCount = 1u;
-	subresourceRange.baseArrayLayer = 0u;
-	subresourceRange.layerCount = 1u;
-
-	VkImageMemoryBarrier2 transitionTextureImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionTextureImageLayoutBarrier.pNext = nullptr;
-	transitionTextureImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE; // No dependencies
-	transitionTextureImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-	transitionTextureImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Image will be written to as transfer source
-	transitionTextureImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionTextureImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionTextureImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionTextureImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionTextureImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionTextureImageLayoutBarrier.image = textureImage->getHandle();
-	transitionTextureImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = 1u;
-	dependencyInfo.pImageMemoryBarriers = &transitionTextureImageLayoutBarrier;
-
-	std::unique_ptr<CommandBuffer> commandBuffer = std::make_unique<CommandBuffer>(*frameData.commandPools[currentFrame], VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-	commandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
-	vkCmdPipelineBarrier2KHR(commandBuffer->getHandle(), &dependencyInfo);
-	commandBuffer->end();
-
-	VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	commandBufferSubmitInfo.pNext = nullptr;
-	commandBufferSubmitInfo.commandBuffer = commandBuffer->getHandle();
-	commandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	submitInfo.pNext = nullptr;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
-	submitInfo.commandBufferInfoCount = 1u;
-	submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
-
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
-
-	copyBufferToImage(*stagingBuffer, *textureImage, to_u32(texWidth), to_u32(texHeight));
-
-	// Transition the texture image to be prepared to be read by shaders
-	transitionTextureImageLayoutBarrier.pNext = nullptr;
-	transitionTextureImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait for transfer to finish as the destination
-	transitionTextureImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionTextureImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-	transitionTextureImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	transitionTextureImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionTextureImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	transitionTextureImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionTextureImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionTextureImageLayoutBarrier.image = textureImage->getHandle();
-	transitionTextureImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = 1u;
-	dependencyInfo.pImageMemoryBarriers = &transitionTextureImageLayoutBarrier;
-
-	commandBuffer->reset();
-	commandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
-	vkCmdPipelineBarrier2KHR(commandBuffer->getHandle(), &dependencyInfo);
-	commandBuffer->end();
-
-	// Use the same submit info
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
+	// Transition to the transfer destination, upload, then transition for shader reads in one submission
+	CommandBuffer commandBuffer{ *frameData.commandPools[0], VK_COMMAND_BUFFER_LEVEL_PRIMARY };
+	commandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+	commandBuffer.imageBarrier(
+		textureImage->getHandle(),
+		colorSubresourceRange(),
+		VK_IMAGE_LAYOUT_UNDEFINED,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_PIPELINE_STAGE_2_NONE, // No dependencies
+		VK_ACCESS_2_NONE,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	commandBuffer.copyBufferToImage(stagingBuffer, *textureImage, to_u32(texWidth), to_u32(texHeight));
+	commandBuffer.imageBarrier(
+		textureImage->getHandle(),
+		colorSubresourceRange(),
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, // Wait for transfer to finish as the destination
+		VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_SHADER_READ_BIT);
+	commandBuffer.end();
+	commandBuffer.submitAndWait(*m_graphicsQueue);
 
 	return textureImage;
 }
 
 void MainApp::createTextureSampler()
 {
-	VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-	samplerInfo.magFilter = VK_FILTER_NEAREST;
-	samplerInfo.minFilter = VK_FILTER_NEAREST;
-	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.anisotropyEnable = VK_TRUE;
-	samplerInfo.maxAnisotropy = device->getPhysicalDevice().getProperties().limits.maxSamplerAnisotropy;
-	samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
-	samplerInfo.unnormalizedCoordinates = VK_FALSE;
-	samplerInfo.compareEnable = VK_FALSE;
-	samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
-	samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-	samplerInfo.mipLodBias = 0.0f;
-	samplerInfo.minLod = 0.0f;
-	samplerInfo.maxLod = 0.0f;
-
-	textureSampler = std::make_unique<Sampler>(*device, samplerInfo);
+	textureSampler = createSampler(*device, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_MIPMAP_MODE_LINEAR, true);
 }
 
 void MainApp::createGBufferSampler()
 {
-	VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-	samplerInfo.magFilter = VK_FILTER_NEAREST;
-	samplerInfo.minFilter = VK_FILTER_NEAREST;
-	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.anisotropyEnable = VK_FALSE;
-	samplerInfo.maxAnisotropy = device->getPhysicalDevice().getProperties().limits.maxSamplerAnisotropy;
-	samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
-	samplerInfo.unnormalizedCoordinates = VK_FALSE;
-	samplerInfo.compareEnable = VK_FALSE;
-	samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
-	samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-	samplerInfo.mipLodBias = 0.0f;
-	samplerInfo.minLod = 0.0f;
-	samplerInfo.maxLod = 0.0f;
-
-	gBufferSampler = std::make_unique<Sampler>(*device, samplerInfo);
+	gBufferSampler = createSampler(*device, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_MIPMAP_MODE_NEAREST, false);
 }
 
 void MainApp::createTaaSampler()
 {
 	// Linear filtering gives the history reprojection sub-pixel accuracy; clamping to the edge keeps
 	// out-of-range reprojection coordinates on the image instead of wrapping around to the opposite side
-	VkSamplerCreateInfo samplerInfo{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-	samplerInfo.magFilter = VK_FILTER_LINEAR;
-	samplerInfo.minFilter = VK_FILTER_LINEAR;
-	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-	samplerInfo.anisotropyEnable = VK_FALSE;
-	samplerInfo.maxAnisotropy = 1.0f;
-	samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-	samplerInfo.unnormalizedCoordinates = VK_FALSE;
-	samplerInfo.compareEnable = VK_FALSE;
-	samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
-	samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-	samplerInfo.mipLodBias = 0.0f;
-	samplerInfo.minLod = 0.0f;
-	samplerInfo.maxLod = 0.0f;
-
-	taaSampler = std::make_unique<Sampler>(*device, samplerInfo);
-}
-
-void MainApp::copyBufferToBuffer(const Buffer &srcBuffer, const Buffer &dstBuffer, VkDeviceSize size)
-{
-	VkBufferCopy bufferCopyRegion{};
-	bufferCopyRegion.srcOffset = 0ull;
-	bufferCopyRegion.dstOffset = 0ull;
-	bufferCopyRegion.size = size;
-
-	std::unique_ptr<CommandBuffer> commandBuffer = std::make_unique<CommandBuffer>(*frameData.commandPools[currentFrame], VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-	commandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
-
-	vkCmdCopyBuffer(commandBuffer->getHandle(), srcBuffer.getHandle(), dstBuffer.getHandle(), 1, &bufferCopyRegion);
-
-	// Execute a transfer to the compute queue, if necessary
-	if (m_graphicsQueue->getFamilyIndex() != m_transferQueue->getFamilyIndex())
-	{
-		LOGEANDABORT("Cases when the graphics and transfer queue are not the same are not supported yet. This logic requires verification as well.");
-
-		VkBufferMemoryBarrier2 bufferMemoryBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 };
-		bufferMemoryBarrier.pNext = nullptr;
-		bufferMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		bufferMemoryBarrier.srcAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
-		bufferMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		bufferMemoryBarrier.dstAccessMask = 0u;
-		bufferMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		bufferMemoryBarrier.dstQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		bufferMemoryBarrier.buffer = srcBuffer.getHandle();
-		bufferMemoryBarrier.offset = 0u;
-		bufferMemoryBarrier.size = size;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 0u;
-		dependencyInfo.pMemoryBarriers = nullptr;
-		dependencyInfo.bufferMemoryBarrierCount = 1u;
-		dependencyInfo.pBufferMemoryBarriers = &bufferMemoryBarrier;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(commandBuffer->getHandle(), &dependencyInfo);
-	}
-
-	commandBuffer->end();
-
-	VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	commandBufferSubmitInfo.pNext = nullptr;
-	commandBufferSubmitInfo.commandBuffer = commandBuffer->getHandle();
-	commandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	submitInfo.pNext = nullptr;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
-	submitInfo.commandBufferInfoCount = 1u;
-	submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
-
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
+	taaSampler = createSampler(*device, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_MIPMAP_MODE_NEAREST, false, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
 }
 
 void MainApp::createVertexBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader)
 {
-	VkDeviceSize bufferSize{ sizeof(objLoader.vertices[0]) * objLoader.vertices.size() };
-
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-	objModelRenderingData.vertexBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, objLoader.vertices.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	copyBufferToBuffer(*stagingBuffer, *(objModelRenderingData.vertexBuffer), bufferSize);
+	objModelRenderingData.vertexBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		objLoader.vertices.data(),
+		objLoader.vertices.size() * sizeof(objLoader.vertices[0]),
+		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 }
 
 void MainApp::createIndexBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader)
 {
-	VkDeviceSize bufferSize{ sizeof(objLoader.indices[0]) * objLoader.indices.size() };
-
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	objModelRenderingData.indexBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, objLoader.indices.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-
-	copyBufferToBuffer(*stagingBuffer, *(objModelRenderingData.indexBuffer), bufferSize);
+	objModelRenderingData.indexBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		objLoader.indices.data(),
+		objLoader.indices.size() * sizeof(objLoader.indices[0]),
+		VK_BUFFER_USAGE_INDEX_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 }
 
 void MainApp::createMaterialBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader)
 {
-	VkDeviceSize bufferSize{ sizeof(objLoader.materials[0]) * objLoader.materials.size() };
-
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	objModelRenderingData.materialsBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, objLoader.materials.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-	copyBufferToBuffer(*stagingBuffer, *(objModelRenderingData.materialsBuffer), bufferSize);
+	objModelRenderingData.materialsBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		objLoader.materials.data(),
+		objLoader.materials.size() * sizeof(objLoader.materials[0]),
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 }
 
 void MainApp::createMaterialBuffer(GltfModelRenderingData &gltfModelRenderingData)
@@ -3878,54 +2636,24 @@ void MainApp::createMaterialBuffer(GltfModelRenderingData &gltfModelRenderingDat
 		allGltfMaterials.push_back(gltfMaterial);
 	}
 
-	VkDeviceSize bufferSize{ gltfMaterials.size() * sizeof(GltfMaterial) };
-
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	gltfModelRenderingData.materialsBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, gltfMaterials.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-	copyBufferToBuffer(*stagingBuffer, *(gltfModelRenderingData.materialsBuffer), bufferSize);
+	gltfModelRenderingData.materialsBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		gltfMaterials.data(),
+		gltfMaterials.size() * sizeof(GltfMaterial),
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 }
 
 void MainApp::createMaterialIndicesBuffer(ObjModelRenderingData &objModelRenderingData, const ObjLoader &objLoader)
 {
-	VkDeviceSize bufferSize{ sizeof(objLoader.materialIndices[0]) * objLoader.materialIndices.size() };
-
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	objModelRenderingData.materialsIndexBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, objLoader.materialIndices.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-	copyBufferToBuffer(*stagingBuffer, *(objModelRenderingData.materialsIndexBuffer), bufferSize);
+	objModelRenderingData.materialsIndexBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		objLoader.materialIndices.data(),
+		objLoader.materialIndices.size() * sizeof(objLoader.materialIndices[0]),
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 }
 
 void MainApp::createUniformBuffers()
@@ -4027,28 +2755,15 @@ void MainApp::prepareParticleData()
 
 	particleBufferSize = allParticleData.size() * sizeof(Particle);
 
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = particleBufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, allParticleData.data(), static_cast<size_t>(particleBufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-
-	// SSBO won't be changed on the host after upload so copy to device local memory
-	particleBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+	// The SSBO is not modified on the host after upload, so it lives in device local memory
+	particleBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		allParticleData.data(),
+		particleBufferSize,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 	setDebugUtilsObjectName(device->getHandle(), particleBuffer->getHandle(), "particleBuffer");
-	copyBufferToBuffer(*stagingBuffer, *(particleBuffer), particleBufferSize);
 }
 
 void MainApp::createDescriptorPool()
@@ -4090,297 +2805,107 @@ void MainApp::createDescriptorPool()
 
 void MainApp::createDescriptorSets()
 {
-	// Global Data Descriptor Set
-	VkDescriptorSetAllocateInfo globalDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	globalDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	globalDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	globalDescriptorSetAllocateInfo.pSetLayouts = &globalDescriptorSetLayout->getHandle();
-	globalDescriptorSet = std::make_unique<DescriptorSet>(*device, globalDescriptorSetAllocateInfo);
+	// Global Data Descriptor Set (camera and lights)
+	globalDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *globalDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), globalDescriptorSet->getHandle(), "globalDescriptorSet");
 
-	VkDescriptorBufferInfo cameraBufferInfo{};
-	cameraBufferInfo.buffer = cameraBuffer->getHandle();
-	cameraBufferInfo.offset = 0;
-	cameraBufferInfo.range = sizeof(CameraData);
-
-	VkDescriptorBufferInfo lightBufferInfo{};
-	lightBufferInfo.buffer = lightBuffer->getHandle();
-	lightBufferInfo.offset = 0;
-	lightBufferInfo.range = sizeof(LightData) * maxLightCount;
-
-	// A VkWriteDescriptorSet only ever writes array elements of a single binding; bindings 0 and 1 need one write each
-	VkWriteDescriptorSet writeGlobalCameraBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGlobalCameraBuffer.dstSet = globalDescriptorSet->getHandle();
-	writeGlobalCameraBuffer.dstBinding = 0;
-	writeGlobalCameraBuffer.dstArrayElement = 0;
-	writeGlobalCameraBuffer.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writeGlobalCameraBuffer.descriptorCount = 1u;
-	writeGlobalCameraBuffer.pBufferInfo = &cameraBufferInfo;
-	writeGlobalCameraBuffer.pImageInfo = nullptr;
-	writeGlobalCameraBuffer.pTexelBufferView = nullptr;
-
-	VkWriteDescriptorSet writeGlobalLightBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGlobalLightBuffer.dstSet = globalDescriptorSet->getHandle();
-	writeGlobalLightBuffer.dstBinding = 1;
-	writeGlobalLightBuffer.dstArrayElement = 0;
-	writeGlobalLightBuffer.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writeGlobalLightBuffer.descriptorCount = 1u;
-	writeGlobalLightBuffer.pBufferInfo = &lightBufferInfo;
-	writeGlobalLightBuffer.pImageInfo = nullptr;
-	writeGlobalLightBuffer.pTexelBufferView = nullptr;
+	const VkDescriptorBufferInfo cameraBufferInfo{ cameraBuffer->getHandle(), 0u, sizeof(CameraData) };
+	const VkDescriptorBufferInfo lightBufferInfo{ lightBuffer->getHandle(), 0u, sizeof(LightData) * maxLightCount };
+	globalDescriptorSet->update(
+	{
+		writeDescriptorBuffer(globalDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cameraBufferInfo),
+		writeDescriptorBuffer(globalDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightBufferInfo)
+	});
 
 	// Object Instance Descriptor Set
-	VkDescriptorSetAllocateInfo objectInstanceDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	objectInstanceDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	objectInstanceDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	objectInstanceDescriptorSetAllocateInfo.pSetLayouts = &objectDescriptorSetLayout->getHandle();
-	objectDescriptorSet = std::make_unique<DescriptorSet>(*device, objectInstanceDescriptorSetAllocateInfo);
+	objectDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *objectDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), objectDescriptorSet->getHandle(), "objectDescriptorSet");
 
-	VkDescriptorBufferInfo currentFrameObjInstanceBufferInfo{};
-	currentFrameObjInstanceBufferInfo.buffer = objInstanceBuffer->getHandle();
-	currentFrameObjInstanceBufferInfo.offset = 0;
-	currentFrameObjInstanceBufferInfo.range = sizeof(ObjInstance) * maxObjInstanceCount;
-
-	VkDescriptorBufferInfo currentFrameGltfInstanceBufferInfo{};
-	currentFrameGltfInstanceBufferInfo.buffer = gltfInstanceBuffer->getHandle();
-	currentFrameGltfInstanceBufferInfo.offset = 0;
-	currentFrameGltfInstanceBufferInfo.range = sizeof(GltfInstance) * maxGltfInstanceCount;
-
-	VkWriteDescriptorSet writeObjInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeObjInstanceBuffer.dstSet = objectDescriptorSet->getHandle();
-	writeObjInstanceBuffer.dstBinding = 0;
-	writeObjInstanceBuffer.dstArrayElement = 0;
-	writeObjInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeObjInstanceBuffer.descriptorCount = 1u;
-	writeObjInstanceBuffer.pBufferInfo = &currentFrameObjInstanceBufferInfo;
-	writeObjInstanceBuffer.pImageInfo = nullptr;
-	writeObjInstanceBuffer.pTexelBufferView = nullptr;
-
-	VkWriteDescriptorSet writeGltfInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGltfInstanceBuffer.dstSet = objectDescriptorSet->getHandle();
-	writeGltfInstanceBuffer.dstBinding = 1;
-	writeGltfInstanceBuffer.dstArrayElement = 0;
-	writeGltfInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeGltfInstanceBuffer.descriptorCount = 1u;
-	writeGltfInstanceBuffer.pBufferInfo = &currentFrameGltfInstanceBufferInfo;
-	writeGltfInstanceBuffer.pImageInfo = nullptr;
-	writeGltfInstanceBuffer.pTexelBufferView = nullptr;
+	const VkDescriptorBufferInfo objInstanceBufferInfo{ objInstanceBuffer->getHandle(), 0u, sizeof(ObjInstance) * maxObjInstanceCount };
+	const VkDescriptorBufferInfo gltfInstanceBufferInfo{ gltfInstanceBuffer->getHandle(), 0u, sizeof(GltfInstance) * maxGltfInstanceCount };
+	objectDescriptorSet->update(
+	{
+		writeDescriptorBuffer(objectDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, objInstanceBufferInfo),
+		writeDescriptorBuffer(objectDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfInstanceBufferInfo)
+	});
 
 	// Post Processing Descriptor Set
-	VkDescriptorSetAllocateInfo postProcessingDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	postProcessingDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	postProcessingDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	postProcessingDescriptorSetAllocateInfo.pSetLayouts = &postProcessingDescriptorSetLayout->getHandle();
-	postProcessingDescriptorSet = std::make_unique<DescriptorSet>(*device, postProcessingDescriptorSetAllocateInfo);
-	setDebugUtilsObjectName(device->getHandle(), postProcessingDescriptorSet->getHandle(), "postProcessingDescriptorSet");
-
 	// Bindings 0, 1 and 2 are the history image, velocity image and scene color image respectively. They are
 	// sampled (not loaded/stored) so that the shader never has to declare a storage image format qualifier that
 	// might disagree with the swapchain-derived formats, and so the history can be filtered when it is reprojected.
-	VkDescriptorImageInfo historyImageInfo{};
-	historyImageInfo.sampler = taaSampler->getHandle();
-	historyImageInfo.imageView = historyImageView->getHandle();
-	historyImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	VkDescriptorImageInfo velocityImageInfo{};
-	velocityImageInfo.sampler = taaSampler->getHandle();
-	velocityImageInfo.imageView = velocityImageView->getHandle();
-	velocityImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	VkDescriptorImageInfo sceneColorImageInfo{};
-	sceneColorImageInfo.sampler = taaSampler->getHandle();
-	sceneColorImageInfo.imageView = outputImageView->getHandle();
-	sceneColorImageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkWriteDescriptorSet, 3> writePostProcessingDescriptorSets{};
-	for (size_t i = 0; i < writePostProcessingDescriptorSets.size(); i++)
-	{
-		writePostProcessingDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writePostProcessingDescriptorSets[i].dstSet = postProcessingDescriptorSet->getHandle();
-		writePostProcessingDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
-		writePostProcessingDescriptorSets[i].dstArrayElement = 0;
-		writePostProcessingDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writePostProcessingDescriptorSets[i].descriptorCount = 1u;
-	}
-	writePostProcessingDescriptorSets[0].pImageInfo = &historyImageInfo;
-	writePostProcessingDescriptorSets[1].pImageInfo = &velocityImageInfo;
-	writePostProcessingDescriptorSets[2].pImageInfo = &sceneColorImageInfo;
+	postProcessingDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *postProcessingDescriptorSetLayout);
+	setDebugUtilsObjectName(device->getHandle(), postProcessingDescriptorSet->getHandle(), "postProcessingDescriptorSet");
 
-	// Taa Descriptor Set
-	VkDescriptorSetAllocateInfo taaDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	taaDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	taaDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	taaDescriptorSetAllocateInfo.pSetLayouts = &taaDescriptorSetLayout->getHandle();
-	taaDescriptorSet = std::make_unique<DescriptorSet>(*device, taaDescriptorSetAllocateInfo);
+	const VkDescriptorImageInfo historyImageInfo{ taaSampler->getHandle(), historyImageView->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+	const VkDescriptorImageInfo velocityImageInfo{ taaSampler->getHandle(), velocityImageView->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+	const VkDescriptorImageInfo sceneColorImageInfo{ taaSampler->getHandle(), outputImageView->getHandle(), VK_IMAGE_LAYOUT_GENERAL };
+	postProcessingDescriptorSet->update(
+	{
+		writeDescriptorImage(postProcessingDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, historyImageInfo),
+		writeDescriptorImage(postProcessingDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, velocityImageInfo),
+		writeDescriptorImage(postProcessingDescriptorSet->getHandle(), 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sceneColorImageInfo)
+	});
+
+	// TAA Descriptor Set
+	taaDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *taaDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), taaDescriptorSet->getHandle(), "taaDescriptorSet");
 
-	// Binding 0 is the previous frame camera buffer
-	VkDescriptorBufferInfo previousFrameCameraBufferInfo{};
-	previousFrameCameraBufferInfo.buffer = previousFrameCameraBuffer->getHandle();
-	previousFrameCameraBufferInfo.offset = 0;
-	previousFrameCameraBufferInfo.range = sizeof(CameraData);
-	std::array<VkDescriptorBufferInfo, 1> taaUniformBufferInfos{ previousFrameCameraBufferInfo };
-
-	VkWriteDescriptorSet writeTaaUniformBufferDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeTaaUniformBufferDescriptorSet.dstSet = taaDescriptorSet->getHandle();
-	writeTaaUniformBufferDescriptorSet.dstBinding = 0;
-	writeTaaUniformBufferDescriptorSet.dstArrayElement = 0;
-	writeTaaUniformBufferDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	writeTaaUniformBufferDescriptorSet.descriptorCount = to_u32(taaUniformBufferInfos.size());
-	writeTaaUniformBufferDescriptorSet.pBufferInfo = taaUniformBufferInfos.data();
-	writeTaaUniformBufferDescriptorSet.pImageInfo = nullptr;
-	writeTaaUniformBufferDescriptorSet.pTexelBufferView = nullptr;
-
-	// Binding 1 is the previous frame object buffer
-	VkDescriptorBufferInfo previousFrameObjInstanceBufferInfo{};
-	previousFrameObjInstanceBufferInfo.buffer = previousFrameObjInstanceBuffer->getHandle();
-	previousFrameObjInstanceBufferInfo.offset = 0;
-	previousFrameObjInstanceBufferInfo.range = sizeof(ObjInstance) * maxObjInstanceCount;
-	std::array<VkDescriptorBufferInfo, 1> taaStorageImageInfos{ previousFrameObjInstanceBufferInfo };
-
-	VkWriteDescriptorSet writeTaaStorageBufferDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeTaaStorageBufferDescriptorSet.dstSet = taaDescriptorSet->getHandle();
-	writeTaaStorageBufferDescriptorSet.dstBinding = 1;
-	writeTaaStorageBufferDescriptorSet.dstArrayElement = 0;
-	writeTaaStorageBufferDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeTaaStorageBufferDescriptorSet.descriptorCount = to_u32(taaStorageImageInfos.size());
-	writeTaaStorageBufferDescriptorSet.pBufferInfo = taaStorageImageInfos.data();
-	writeTaaStorageBufferDescriptorSet.pImageInfo = nullptr;
-	writeTaaStorageBufferDescriptorSet.pTexelBufferView = nullptr;
+	const VkDescriptorBufferInfo previousFrameCameraBufferInfo{ previousFrameCameraBuffer->getHandle(), 0u, sizeof(CameraData) };
+	const VkDescriptorBufferInfo previousFrameObjInstanceBufferInfo{ previousFrameObjInstanceBuffer->getHandle(), 0u, sizeof(ObjInstance) * maxObjInstanceCount };
+	taaDescriptorSet->update(
+	{
+		writeDescriptorBuffer(taaDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, previousFrameCameraBufferInfo),
+		writeDescriptorBuffer(taaDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, previousFrameObjInstanceBufferInfo)
+	});
 
 	// Particle Buffer Descriptor Set
-	VkDescriptorSetAllocateInfo particleComputeDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	particleComputeDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	particleComputeDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	particleComputeDescriptorSetAllocateInfo.pSetLayouts = &particleComputeDescriptorSetLayout->getHandle();
-	particleComputeDescriptorSet = std::make_unique<DescriptorSet>(*device, particleComputeDescriptorSetAllocateInfo);
+	particleComputeDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *particleComputeDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), particleComputeDescriptorSet->getHandle(), "particleComputeDescriptorSet");
 
-	// Binding 0 is the particle buffer
-	VkDescriptorBufferInfo particleBufferInfo{};
-	particleBufferInfo.buffer = particleBuffer->getHandle();
-	particleBufferInfo.offset = 0;
-	particleBufferInfo.range = sizeof(Particle) * computeParticlesPushConstants.particleCount;
-	std::array<VkDescriptorBufferInfo, 1> particleComputeStorageBufferInfos{ particleBufferInfo };
-
-	VkWriteDescriptorSet writeParticleComputeStorageBufferDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeParticleComputeStorageBufferDescriptorSet.dstSet = particleComputeDescriptorSet->getHandle();
-	writeParticleComputeStorageBufferDescriptorSet.dstBinding = 0;
-	writeParticleComputeStorageBufferDescriptorSet.dstArrayElement = 0;
-	writeParticleComputeStorageBufferDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeParticleComputeStorageBufferDescriptorSet.descriptorCount = to_u32(particleComputeStorageBufferInfos.size());
-	writeParticleComputeStorageBufferDescriptorSet.pBufferInfo = particleComputeStorageBufferInfos.data();
-	writeParticleComputeStorageBufferDescriptorSet.pImageInfo = nullptr;
-	writeParticleComputeStorageBufferDescriptorSet.pTexelBufferView = nullptr;
+	const VkDescriptorBufferInfo particleBufferInfo{ particleBuffer->getHandle(), 0u, sizeof(Particle) * computeParticlesPushConstants.particleCount };
+	particleComputeDescriptorSet->update(
+	{
+		writeDescriptorBuffer(particleComputeDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, particleBufferInfo)
+	});
 
 	// Texture Descriptor Set
-	VkDescriptorSetAllocateInfo textureDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	textureDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	textureDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	textureDescriptorSetAllocateInfo.pSetLayouts = &textureDescriptorSetLayout->getHandle();
-	textureDescriptorSet = std::make_unique<DescriptorSet>(*device, textureDescriptorSetAllocateInfo);
+	textureDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *textureDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), textureDescriptorSet->getHandle(), "textureDescriptorSet");
 
 	std::vector<VkDescriptorImageInfo> textureImageInfos;
+	textureImageInfos.reserve(textureImageViews.size());
 	for (auto &texture : textureImageViews)
 	{
-		VkDescriptorImageInfo textureImageInfo{};
-		textureImageInfo.sampler = textureSampler->getHandle();
-		textureImageInfo.imageView = texture->getHandle();
-		textureImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		textureImageInfos.push_back(textureImageInfo);
+		textureImageInfos.push_back({ textureSampler->getHandle(), texture->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL });
 	}
 
-	// Binding 0 is the texture image
-	VkWriteDescriptorSet writeTextureDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeTextureDescriptorSet.dstSet = textureDescriptorSet->getHandle();
-	writeTextureDescriptorSet.dstBinding = 0;
-	writeTextureDescriptorSet.dstArrayElement = 0;
-	writeTextureDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writeTextureDescriptorSet.descriptorCount = to_u32(textureImageInfos.size());
-	writeTextureDescriptorSet.pImageInfo = textureImageInfos.data();
-	writeTextureDescriptorSet.pBufferInfo = nullptr;
-	writeTextureDescriptorSet.pTexelBufferView = nullptr;
+	textureDescriptorSet->update(
+	{
+		writeDescriptorImage(textureDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textureImageInfos.front(), 0u, to_u32(textureImageInfos.size()))
+	});
 
 	// Geometry Buffer Descriptor Set
-	VkDescriptorSetAllocateInfo geometryBufferDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	geometryBufferDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	geometryBufferDescriptorSetAllocateInfo.descriptorSetCount = 1u;
-	geometryBufferDescriptorSetAllocateInfo.pSetLayouts = &geometryBufferDescriptorSetLayout->getHandle();
-	geometryBufferDescriptorSet = std::make_unique<DescriptorSet>(*device, geometryBufferDescriptorSetAllocateInfo);
+	geometryBufferDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *geometryBufferDescriptorSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), geometryBufferDescriptorSet->getHandle(), "geometryBufferDescriptorSet");
 
-	VkDescriptorImageInfo positionImageInfo{};
-	positionImageInfo.sampler = gBufferSampler->getHandle();
-	positionImageInfo.imageView = positionImageView->getHandle();
-	positionImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkDescriptorImageInfo normalImageInfo{};
-	normalImageInfo.sampler = gBufferSampler->getHandle();
-	normalImageInfo.imageView = normalImageView->getHandle();
-	normalImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkDescriptorImageInfo uv0ImageInfo{};
-	uv0ImageInfo.sampler = gBufferSampler->getHandle();
-	uv0ImageInfo.imageView = uv0ImageView->getHandle();
-	uv0ImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkDescriptorImageInfo uv1ImageInfo{};
-	uv1ImageInfo.sampler = gBufferSampler->getHandle();
-	uv1ImageInfo.imageView = uv1ImageView->getHandle();
-	uv1ImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkDescriptorImageInfo color0ImageInfo{};
-	color0ImageInfo.sampler = gBufferSampler->getHandle();
-	color0ImageInfo.imageView = color0ImageView->getHandle();
-	color0ImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkDescriptorImageInfo materialIndexImageInfo{};
-	materialIndexImageInfo.sampler = gBufferSampler->getHandle();
-	materialIndexImageInfo.imageView = materialIndexImageView->getHandle();
-	materialIndexImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	const std::array<VkDescriptorImageInfo, 6> geometryDataImageInfos
+	{
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), positionImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), normalImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), uv0ImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), uv1ImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), color0ImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		VkDescriptorImageInfo{ gBufferSampler->getHandle(), materialIndexImageView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+	};
+
 	// The geometry buffer set has one binding per image, so each one needs its own write
-	std::array<VkDescriptorImageInfo, 6> geometryDataImageInfos
+	std::vector<VkWriteDescriptorSet> geometryBufferWrites;
+	geometryBufferWrites.reserve(geometryDataImageInfos.size());
+	for (size_t i = 0; i < geometryDataImageInfos.size(); ++i)
 	{
-		positionImageInfo,
-		normalImageInfo,
-		uv0ImageInfo,
-		uv1ImageInfo,
-		color0ImageInfo,
-		materialIndexImageInfo
-	};
-
-	std::array<VkWriteDescriptorSet, 6> writeGeometryDescriptorSets{};
-	for (size_t i = 0; i < writeGeometryDescriptorSets.size(); i++)
-	{
-		writeGeometryDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writeGeometryDescriptorSets[i].dstSet = geometryBufferDescriptorSet->getHandle();
-		writeGeometryDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
-		writeGeometryDescriptorSets[i].dstArrayElement = 0;
-		writeGeometryDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writeGeometryDescriptorSets[i].descriptorCount = 1u;
-		writeGeometryDescriptorSets[i].pImageInfo = &geometryDataImageInfos[i];
+		geometryBufferWrites.push_back(writeDescriptorImage(geometryBufferDescriptorSet->getHandle(), to_u32(i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, geometryDataImageInfos[i]));
 	}
-
-	std::array<VkWriteDescriptorSet, 17> writeDescriptorSets
-	{
-		writeGlobalCameraBuffer,
-		writeGlobalLightBuffer,
-		writeObjInstanceBuffer,
-		writeGltfInstanceBuffer,
-
-		writePostProcessingDescriptorSets[0],
-		writePostProcessingDescriptorSets[1],
-		writePostProcessingDescriptorSets[2],
-
-		writeTaaUniformBufferDescriptorSet,
-		writeTaaStorageBufferDescriptorSet,
-
-		writeParticleComputeStorageBufferDescriptorSet,
-		writeTextureDescriptorSet,
-
-		writeGeometryDescriptorSets[0],
-		writeGeometryDescriptorSets[1],
-		writeGeometryDescriptorSets[2],
-		writeGeometryDescriptorSets[3],
-		writeGeometryDescriptorSets[4],
-		writeGeometryDescriptorSets[5]
-	};
-	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
-
+	geometryBufferDescriptorSet->update(geometryBufferWrites);
 
 	// Per-Material descriptor sets. The bindless sampler arrays are indexed by the combined material index, so
 	// OBJ materials (appended to allGltfMaterials when their model loaded) fill the same arrays as the glTF ones.
@@ -4516,38 +3041,20 @@ void MainApp::createDescriptorSets()
 	}
 
 	{
-		// TODO: move buffer copy out of this method
+		// TODO: move buffer creation out of this method
 		// Create gltfMaterialsBuffer
-		VkDeviceSize bufferSize{ sizeof(GltfMaterial) * allGltfMaterials.size() };
+		const VkDeviceSize bufferSize{ sizeof(GltfMaterial) * allGltfMaterials.size() };
 
-		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-		bufferInfo.size = bufferSize;
-		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-		VmaAllocationCreateInfo memoryInfo{};
-		memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-		std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags;
-		memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-		gltfMaterialsBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-
-		void *mappedData = stagingBuffer->map();
-		memcpy(mappedData, allGltfMaterials.data(), static_cast<size_t>(bufferSize));
-		stagingBuffer->unmap();
-		stagingBuffer->flush();
-		copyBufferToBuffer(*stagingBuffer, *gltfMaterialsBuffer, bufferSize);
+		gltfMaterialsBuffer = Buffer::createDeviceLocal(
+			*device,
+			*m_graphicsQueue,
+			*frameData.commandPools[0],
+			allGltfMaterials.data(),
+			bufferSize,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | m_rayTracingBufferUsageFlags);
 
 		// Create descriptor set
-		VkDescriptorSetAllocateInfo gltfMaterialsDescriptorSetAllocateInfo{};
-		gltfMaterialsDescriptorSetAllocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		gltfMaterialsDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-		gltfMaterialsDescriptorSetAllocateInfo.pSetLayouts = &gltfMaterialDescriptorSetLayout->getHandle();
-		gltfMaterialsDescriptorSetAllocateInfo.descriptorSetCount = 1u;
-		gltfMaterialDescriptorSet = std::make_unique<DescriptorSet>(*device, gltfMaterialsDescriptorSetAllocateInfo);
+		gltfMaterialDescriptorSet = std::make_unique<DescriptorSet>(*device, *descriptorPool, *gltfMaterialDescriptorSetLayout);
 
 		// Write to descriptor set
 		VkDescriptorBufferInfo gltfMaterialBufferInfo{};
@@ -4555,14 +3062,7 @@ void MainApp::createDescriptorSets()
 		gltfMaterialBufferInfo.offset = 0;
 		gltfMaterialBufferInfo.range = bufferSize;
 
-		VkWriteDescriptorSet writeDescriptorSet{};
-		writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		writeDescriptorSet.descriptorCount = 1;
-		writeDescriptorSet.dstSet = gltfMaterialDescriptorSet->getHandle();
-		writeDescriptorSet.dstBinding = 0;
-		writeDescriptorSet.pBufferInfo = &gltfMaterialBufferInfo;
-		vkUpdateDescriptorSets(device->getHandle(), 1, &writeDescriptorSet, 0, nullptr);
+		gltfMaterialDescriptorSet->update({ writeDescriptorBuffer(gltfMaterialDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfMaterialBufferInfo) });
 	}
 
 	// allGltfMaterialSamplersDescriptors
@@ -4579,7 +3079,7 @@ void MainApp::createDescriptorSets()
 		{
 			writeDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writeDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			writeDescriptorSets[i].descriptorCount = allGltfMaterials.size();
+			writeDescriptorSets[i].descriptorCount = to_u32(allGltfMaterials.size());
 			writeDescriptorSets[i].dstSet = allGltfMaterialSamplersDescriptorSet->getHandle();
 			writeDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
 		}
@@ -4609,22 +3109,11 @@ void MainApp::setupNodeDescriptorSet(vulkr::gltf::Node *node, Buffer *morphTarge
 		morphBufferInfo.offset = 0;
 		morphBufferInfo.range = VK_WHOLE_SIZE;
 
-		std::array<VkWriteDescriptorSet, 2> writeDescriptorSets{};
-		writeDescriptorSets[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writeDescriptorSets[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-		writeDescriptorSets[0].descriptorCount = 1;
-		writeDescriptorSets[0].dstSet = node->mesh->uniformBuffer.descriptorSet;
-		writeDescriptorSets[0].dstBinding = 0;
-		writeDescriptorSets[0].pBufferInfo = &node->mesh->uniformBuffer.descriptor;
-
-		writeDescriptorSets[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writeDescriptorSets[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		writeDescriptorSets[1].descriptorCount = 1;
-		writeDescriptorSets[1].dstSet = node->mesh->uniformBuffer.descriptorSet;
-		writeDescriptorSets[1].dstBinding = 1;
-		writeDescriptorSets[1].pBufferInfo = &morphBufferInfo;
-
-		vkUpdateDescriptorSets(device->getHandle(), static_cast<uint32_t>(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
+		const std::vector<VkWriteDescriptorSet> writeDescriptorSets{
+			writeDescriptorBuffer(node->mesh->uniformBuffer.descriptorSet, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, node->mesh->uniformBuffer.descriptor),
+			writeDescriptorBuffer(node->mesh->uniformBuffer.descriptorSet, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, morphBufferInfo)
+		};
+		vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
 	}
 
 	for (auto &child : node->children)
@@ -4674,7 +3163,6 @@ void MainApp::setupSynchronizationObjects()
 		frameData.geometryBufferPopulationFinishedSemaphores[i] = semaphorePool->requestSemaphore();
 		frameData.offscreenRenderingFinishedSemaphores[i] = semaphorePool->requestSemaphore();
 		frameData.postProcessRenderingFinishedSemaphores[i] = semaphorePool->requestSemaphore();
-		frameData.computeParticlesFinishedSemaphores[i] = semaphorePool->requestSemaphore();
 
 		frameData.inFlightFences[i] = fencePool->requestFence();
 
@@ -4682,7 +3170,6 @@ void MainApp::setupSynchronizationObjects()
 		setDebugUtilsObjectName(device->getHandle(), frameData.geometryBufferPopulationFinishedSemaphores[i], "geometryBufferPopulationFinishedSemaphores for frame #" + std::to_string(i));
 		setDebugUtilsObjectName(device->getHandle(), frameData.offscreenRenderingFinishedSemaphores[i], "offscreenRenderingFinishedSemaphores for frame #" + std::to_string(i));
 		setDebugUtilsObjectName(device->getHandle(), frameData.postProcessRenderingFinishedSemaphores[i], "postProcessRenderingFinishedSemaphores for frame #" + std::to_string(i));
-		setDebugUtilsObjectName(device->getHandle(), frameData.computeParticlesFinishedSemaphores[i], "computeParticlesFinishedSemaphores for frame #" + std::to_string(i));
 	}
 }
 
@@ -4736,9 +3223,6 @@ void MainApp::loadObjModel(const std::string &objFilePath)
 	objModelRenderingData.verticesCount = to_u32(objLoader.vertices.size());
 	objModelRenderingData.indicesCount = to_u32(objLoader.indices.size());
 
-#ifdef MULTI_THREAD
-	std::scoped_lock<std::mutex> bufferLock(bufferMutex); // Lock
-#endif
 	createVertexBuffer(objModelRenderingData, objLoader);
 	createIndexBuffer(objModelRenderingData, objLoader);
 	createMaterialBuffer(objModelRenderingData, objLoader);
@@ -4762,8 +3246,6 @@ void MainApp::loadGltfModel(const std::string &gltfFilePath)
 	LOGD("Started loading scene from {}", gltfFilePath);
 	GltfModelRenderingData gltfModelRenderingData;
 	gltfModelRenderingData.filePath = gltfFilePath;
-	animationIndex = 0;
-	animationTimer = 0.0f;
 	auto tStart = std::chrono::high_resolution_clock::now();
 	gltfModelRenderingData.gltfModel.loadFromFile(gltfFilePath, device.get(), frameData.commandPools[0].get(), m_transferQueue->getHandle());
 	createMaterialBuffer(gltfModelRenderingData);
@@ -4910,13 +3392,6 @@ void MainApp::loadModels()
 		}
 	}
 
-#ifdef MULTI_THREAD
-	// TODO: we need to set up separate threads to load the obj and gltf files above (eg. modelLoadThreads.push_back(std::thread(&MainApp::loadModel, this, modelFile)) and then run threads.join 
-	for (auto &threads : modelLoadThreads)
-	{
-		threads.join();
-	}
-#endif
 }
 
 void MainApp::createSceneInstances()
@@ -5047,176 +3522,74 @@ void MainApp::resetFrameSinceViewChange()
 void MainApp::createImageResourcesForFrames()
 {
 	VkExtent3D extent{ swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, 1u };
-	VkImageSubresourceRange subresourceRange = {};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = 0u;
-	subresourceRange.levelCount = 1u;
-	subresourceRange.baseArrayLayer = 0u;
-	subresourceRange.layerCount = 1u;
+	const VkFormat swapchainFormat = swapchain->getProperties().surfaceFormat.format;
 
 	// Main scene color is an HDR rendering target: scene-referred linear float color, so lighting values
 	// above 1 survive until the post-process resolve applies exposure and tone mapping. This is not HDR
 	// display output; the swapchain remains SDR UNORM. The target is sampled by the resolve, written by
 	// rasterization/deferred shading, and used as the storage image by the ray tracer.
-	const VkFormat outputImageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-	std::unique_ptr<Image> outputImage = std::make_unique<Image>(*device, outputImageFormat, extent, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	outputImageView = std::make_unique<ImageView>(std::move(outputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, outputImageFormat);
+	//
+	// postProcessImage is the LDR, display-referred output of the post processing pass. It is copied to the
+	// swapchain and, before the UI is composited, to the history image.
+	//
+	// historyImage holds the previous frame's resolved color, reprojected by the TAA resolve.
+	//
+	// velocityImage holds screen space motion vectors. The format has to be signed and floating point:
+	// motion vectors are regularly negative, and an unorm target would clamp the negative half away.
+	const VkImageUsageFlags gBufferUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
 
-	// LDR, display-referred output of the post processing pass. This is copied to the swapchain and, before the
-	// UI is composited, to the history image.
-	VkFormat postProcessImageFormat = swapchain->getProperties().surfaceFormat.format;
-	std::unique_ptr<Image> postProcessImage = std::make_unique<Image>(*device, postProcessImageFormat, extent, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	postProcessImageView = std::make_unique<ImageView>(std::move(postProcessImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, postProcessImageFormat);
+	struct RenderTarget
+	{
+		const char *name;
+		VkFormat format;
+		VkImageUsageFlags usage;
+		std::unique_ptr<ImageView> *view;
+		bool transitionToGeneral;
+	};
 
-	// Previous frame's resolved color, reprojected by the TAA resolve
-	VkFormat historyImageFormat = swapchain->getProperties().surfaceFormat.format;
-	std::unique_ptr<Image> historyImage = std::make_unique<Image>(*device, historyImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	historyImageView = std::make_unique<ImageView>(std::move(historyImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, historyImageFormat);
+	const RenderTarget renderTargets[]
+	{
+		{ "outputImage", VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &outputImageView, true },
+		{ "postProcessImage", swapchainFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &postProcessImageView, true },
+		{ "historyImage", swapchainFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &historyImageView, true },
+		{ "velocityImage", VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &velocityImageView, true },
+		{ "positionImage", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &positionImageView, false },
+		{ "normalImage", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &normalImageView, false },
+		{ "uv0Image", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &uv0ImageView, false },
+		{ "uv1Image", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &uv1ImageView, false },
+		{ "color0Image", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &color0ImageView, false },
+		{ "materialIndexImage", VK_FORMAT_R32G32B32A32_SFLOAT, gBufferUsage, &materialIndexImageView, false },
+	};
 
-	// Screen space motion vectors. The format has to be signed and floating point: motion vectors are regularly
-	// negative, and an unorm target would clamp the negative half of the range away.
-	VkFormat velocityImageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-	std::unique_ptr<Image> velocityImage = std::make_unique<Image>(*device, velocityImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	velocityImageView = std::make_unique<ImageView>(std::move(velocityImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, velocityImageFormat);
+	std::vector<VkImageMemoryBarrier2> initialBarriers;
+	for (const RenderTarget &renderTarget : renderTargets)
+	{
+		std::unique_ptr<Image> image = std::make_unique<Image>(*device, renderTarget.format, extent, renderTarget.usage, VMA_MEMORY_USAGE_GPU_ONLY);
+		*renderTarget.view = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, renderTarget.format);
 
-	// Images required for deferred rendering
-	VkFormat positionImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> positionImage = std::make_unique<Image>(*device, positionImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	positionImageView = std::make_unique<ImageView>(std::move(positionImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, positionImageFormat);
+		setDebugUtilsObjectName(device->getHandle(), (*renderTarget.view)->getImage()->getHandle(), renderTarget.name);
+		setDebugUtilsObjectName(device->getHandle(), (*renderTarget.view)->getHandle(), std::string(renderTarget.name) + "View");
 
-	VkFormat normalImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> normalImage = std::make_unique<Image>(*device, normalImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	normalImageView = std::make_unique<ImageView>(std::move(normalImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, normalImageFormat);
+		if (renderTarget.transitionToGeneral)
+		{
+			initialBarriers.push_back(imageMemoryBarrier(
+				(*renderTarget.view)->getImage()->getHandle(),
+				colorSubresourceRange(),
+				VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_GENERAL,
+				VK_PIPELINE_STAGE_2_NONE, // No synchronization required on initial setup
+				VK_ACCESS_2_NONE,
+				VK_PIPELINE_STAGE_2_NONE,
+				VK_ACCESS_2_NONE));
+		}
+	}
 
-	VkFormat uv0ImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> uv0Image = std::make_unique<Image>(*device, uv0ImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	uv0ImageView = std::make_unique<ImageView>(std::move(uv0Image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, uv0ImageFormat);
-
-	VkFormat uv1ImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> uv1Image = std::make_unique<Image>(*device, uv1ImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	uv1ImageView = std::make_unique<ImageView>(std::move(uv1Image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, uv1ImageFormat);
-
-	VkFormat color0ImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> color0Image = std::make_unique<Image>(*device, color0ImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	color0ImageView = std::make_unique<ImageView>(std::move(color0Image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, color0ImageFormat);
-
-	VkFormat materialIndexImageFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
-	std::unique_ptr<Image> materialIndexImage = std::make_unique<Image>(*device, materialIndexImageFormat, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VMA_MEMORY_USAGE_GPU_ONLY);
-	materialIndexImageView = std::make_unique<ImageView>(std::move(materialIndexImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, materialIndexImageFormat);
-
-	// Set debug markers
-	setDebugUtilsObjectName(device->getHandle(), outputImageView->getImage()->getHandle(), "outputImage");
-	setDebugUtilsObjectName(device->getHandle(), outputImageView->getHandle(), "outputImageView");
-	setDebugUtilsObjectName(device->getHandle(), postProcessImageView->getImage()->getHandle(), "postProcessImage");
-	setDebugUtilsObjectName(device->getHandle(), postProcessImageView->getHandle(), "postProcessImageView");
-	setDebugUtilsObjectName(device->getHandle(), historyImageView->getImage()->getHandle(), "historyImage");
-	setDebugUtilsObjectName(device->getHandle(), historyImageView->getHandle(), "historyImageView");
-	setDebugUtilsObjectName(device->getHandle(), velocityImageView->getImage()->getHandle(), "velocityImage");
-	setDebugUtilsObjectName(device->getHandle(), velocityImageView->getHandle(), "velocityImageView");
-	setDebugUtilsObjectName(device->getHandle(), positionImageView->getImage()->getHandle(), "positionImage");
-	setDebugUtilsObjectName(device->getHandle(), positionImageView->getHandle(), "positionImageView");
-	setDebugUtilsObjectName(device->getHandle(), normalImageView->getImage()->getHandle(), "normalImage");
-	setDebugUtilsObjectName(device->getHandle(), normalImageView->getHandle(), "normalImageView");
-	setDebugUtilsObjectName(device->getHandle(), uv0ImageView->getImage()->getHandle(), "uv0Image");
-	setDebugUtilsObjectName(device->getHandle(), uv0ImageView->getHandle(), "uv0ImageView");
-	setDebugUtilsObjectName(device->getHandle(), uv1ImageView->getImage()->getHandle(), "uv1Image");
-	setDebugUtilsObjectName(device->getHandle(), uv1ImageView->getHandle(), "uv1ImageView");
-	setDebugUtilsObjectName(device->getHandle(), color0ImageView->getImage()->getHandle(), "color0Image");
-	setDebugUtilsObjectName(device->getHandle(), color0ImageView->getHandle(), "color0ImageView");
-	setDebugUtilsObjectName(device->getHandle(), materialIndexImageView->getImage()->getHandle(), "materialIndexImage");
-	setDebugUtilsObjectName(device->getHandle(), materialIndexImageView->getHandle(), "materialIndexImageView");
-
-	// Create memory barriers for layout transition
-	VkImageMemoryBarrier2 transitionOutputImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionOutputImageLayoutBarrier.pNext = nullptr;
-	transitionOutputImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE; // No synchronization required on initial setup
-	transitionOutputImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-	transitionOutputImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-	transitionOutputImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionOutputImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionOutputImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionOutputImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionOutputImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionOutputImageLayoutBarrier.image = outputImageView->getImage()->getHandle();
-	transitionOutputImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	VkImageMemoryBarrier2 transitionCopyOutputImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionCopyOutputImageLayoutBarrier.pNext = nullptr;
-	transitionCopyOutputImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE; // No synchronization required on initial setup
-	transitionCopyOutputImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-	transitionCopyOutputImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-	transitionCopyOutputImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionCopyOutputImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionCopyOutputImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionCopyOutputImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionCopyOutputImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionCopyOutputImageLayoutBarrier.image = postProcessImageView->getImage()->getHandle();
-	transitionCopyOutputImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	VkImageMemoryBarrier2 transitionHistoryImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionHistoryImageLayoutBarrier.pNext = nullptr;
-	transitionHistoryImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE; // No synchronization required on initial setup
-	transitionHistoryImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-	transitionHistoryImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-	transitionHistoryImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionHistoryImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionHistoryImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionHistoryImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionHistoryImageLayoutBarrier.image = historyImageView->getImage()->getHandle();
-	transitionHistoryImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	VkImageMemoryBarrier2 transitionVelocityImageLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionVelocityImageLayoutBarrier.pNext = nullptr;
-	transitionVelocityImageLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE; // No synchronization required on initial setup
-	transitionVelocityImageLayoutBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-	transitionVelocityImageLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-	transitionVelocityImageLayoutBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-	transitionVelocityImageLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transitionVelocityImageLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionVelocityImageLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionVelocityImageLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionVelocityImageLayoutBarrier.image = velocityImageView->getImage()->getHandle();
-	transitionVelocityImageLayoutBarrier.subresourceRange = subresourceRange;
-
-	std::vector<VkImageMemoryBarrier2> imageTransitionMemoryBarriers;
-	imageTransitionMemoryBarriers.push_back(transitionOutputImageLayoutBarrier);
-	imageTransitionMemoryBarriers.push_back(transitionCopyOutputImageLayoutBarrier);
-	imageTransitionMemoryBarriers.push_back(transitionHistoryImageLayoutBarrier);
-	imageTransitionMemoryBarriers.push_back(transitionVelocityImageLayoutBarrier);
-
-	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = to_u32(imageTransitionMemoryBarriers.size());
-	dependencyInfo.pImageMemoryBarriers = imageTransitionMemoryBarriers.data();
-
-	std::unique_ptr<CommandBuffer> commandBuffer = std::make_unique<CommandBuffer>(*frameData.commandPools[currentFrame], VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-	commandBuffer->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
-	vkCmdPipelineBarrier2KHR(commandBuffer->getHandle(), &dependencyInfo);
-	commandBuffer->end();
-
-	VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	commandBufferSubmitInfo.pNext = nullptr;
-	commandBufferSubmitInfo.commandBuffer = commandBuffer->getHandle();
-	commandBufferSubmitInfo.deviceMask = 0u;
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	submitInfo.pNext = nullptr;
-	submitInfo.flags = 0u;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
-	submitInfo.commandBufferInfoCount = 1u;
-	submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
-
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	// TODO evaluate whether we can reduce the number of vkQueueWaitIdle and have just one at the end of the setup phrase before the main rendering loop begins
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
+	CommandBuffer commandBuffer{ *frameData.commandPools[0], VK_COMMAND_BUFFER_LEVEL_PRIMARY };
+	commandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+	commandBuffer.imageBarriers(initialBarriers);
+	commandBuffer.end();
+	// TODO evaluate whether we can reduce the number of queue waits and have just one at the end of the setup phase
+	commandBuffer.submitAndWait(*m_graphicsQueue);
 }
 
 // Convert an OBJ model into the ray tracing geometry used to build the BLAS
@@ -5442,7 +3815,7 @@ void MainApp::updateGltfRtDeformation()
 	}
 }
 
-void MainApp::recordGltfBlasRefits(VkCommandBuffer commandBuffer)
+void MainApp::recordGltfBlasRefits(CommandBuffer &commandBuffer)
 {
 	if (m_gltfDynamicMeshes.empty() || m_gltfDynamicScratchBuffer == nullptr)
 	{
@@ -5450,23 +3823,9 @@ void MainApp::recordGltfBlasRefits(VkCommandBuffer commandBuffer)
 	}
 
 	// The deformed vertices were written from the host above; make them visible to the build
-	VkMemoryBarrier2 hostToBuildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-	hostToBuildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-	hostToBuildBarrier.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
-	hostToBuildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-	hostToBuildBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-
-	VkDependencyInfo hostDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	hostDependencyInfo.pNext = nullptr;
-	hostDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	hostDependencyInfo.memoryBarrierCount = 1u;
-	hostDependencyInfo.pMemoryBarriers = &hostToBuildBarrier;
-	hostDependencyInfo.bufferMemoryBarrierCount = 0u;
-	hostDependencyInfo.pBufferMemoryBarriers = nullptr;
-	hostDependencyInfo.imageMemoryBarrierCount = 0u;
-	hostDependencyInfo.pImageMemoryBarriers = nullptr;
-
-	vkCmdPipelineBarrier2KHR(commandBuffer, &hostDependencyInfo);
+	commandBuffer.memoryBarrier(
+		VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
 	VkBufferDeviceAddressInfo scratchAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
 	scratchAddressInfo.buffer = m_gltfDynamicScratchBuffer->getHandle();
@@ -5487,27 +3846,15 @@ void MainApp::recordGltfBlasRefits(VkCommandBuffer commandBuffer)
 		buildInfo.dstAccelerationStructure = blas.accelerationStructure->accelerationStuctureKHR;
 		buildInfo.scratchData.deviceAddress = scratchAddress;
 
-		vkCmdBuildAccelerationStructuresKHR(commandBuffer, 1u, &buildInfo, dynamicMesh.buildRangeOffsets.data());
+		vkCmdBuildAccelerationStructuresKHR(commandBuffer.getHandle(), 1u, &buildInfo, dynamicMesh.buildRangeOffsets.data());
 
 		// All refits reuse one scratch buffer; the last one also has to be visible to the TLAS build
 		const bool isLast = dynamicIndex + 1u == m_gltfDynamicMeshes.size();
-		VkMemoryBarrier2 buildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		buildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-		buildBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-		buildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-		buildBarrier.dstAccessMask = isLast ? VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR : VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-
-		VkDependencyInfo buildDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		buildDependencyInfo.pNext = nullptr;
-		buildDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		buildDependencyInfo.memoryBarrierCount = 1u;
-		buildDependencyInfo.pMemoryBarriers = &buildBarrier;
-		buildDependencyInfo.bufferMemoryBarrierCount = 0u;
-		buildDependencyInfo.pBufferMemoryBarriers = nullptr;
-		buildDependencyInfo.imageMemoryBarrierCount = 0u;
-		buildDependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(commandBuffer, &buildDependencyInfo);
+		commandBuffer.memoryBarrier(
+			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			isLast ? VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR : VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
 	}
 }
 
@@ -5679,7 +4026,6 @@ void MainApp::buildBlas()
 	// Finding sizes to create acceleration structures and scratch
 	// Keep the largest scratch buffer size, to use only one scratch for all build
 	VkDeviceSize              maxScratch{ 0ull };          // Largest scratch buffer for our BLAS
-	std::vector<VkDeviceSize> originalSizes(blasCount);  // use for stats
 
 	for (size_t idx = 0; idx < blasCount; idx++)
 	{
@@ -5712,9 +4058,6 @@ void MainApp::buildBlas()
 		m_blas[idx].flags = blasBuildFlags[idx];
 		m_blas[idx].buildScratchSize = sizeInfo.buildScratchSize;
 		maxScratch = std::max(maxScratch, sizeInfo.buildScratchSize);
-
-		// Stats - Original size
-		originalSizes[idx] = sizeInfo.accelerationStructureSize;
 	}
 
 	// Persistent scratch for the per-frame refits of deformed glTF BLASes
@@ -5758,20 +4101,6 @@ void MainApp::buildBlas()
 	bufferDeviceAddressInfo.buffer = scratchBuffer->getHandle();
 	VkDeviceAddress scratchAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
 
-	// Is compaction requested?
-	bool doCompaction = (buildAccelerationStructureFlags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR)
-		== VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-
-	LOGD("Acceleration structure compaction is {}", doCompaction ? "enabled" : "disabled");
-
-	// Allocate a query pool for storing the needed size for every BLAS compaction.
-	VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-	qpci.queryCount = blasCount;
-	qpci.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
-	VkQueryPool queryPool;
-	vkCreateQueryPool(device->getHandle(), &qpci, nullptr, &queryPool);
-	vkResetQueryPool(device->getHandle(), queryPool, 0, blasCount);
-
 	// Allocate a command pool for queue of given queue index.
 	// To avoid timeout, record and submit one command buffer per AS build.
 	CommandPool asCommandPool(*device, m_graphicsQueue->getFamilyIndex(), VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
@@ -5797,23 +4126,9 @@ void MainApp::buildBlas()
 		// Deformed glTF vertices were written from the host before this submission
 		if ((blas.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0)
 		{
-			VkMemoryBarrier2 hostToBuildBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-			hostToBuildBarrier.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-			hostToBuildBarrier.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
-			hostToBuildBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-			hostToBuildBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-
-			VkDependencyInfo hostDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-			hostDependencyInfo.pNext = nullptr;
-			hostDependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-			hostDependencyInfo.memoryBarrierCount = 1u;
-			hostDependencyInfo.pMemoryBarriers = &hostToBuildBarrier;
-			hostDependencyInfo.bufferMemoryBarrierCount = 0u;
-			hostDependencyInfo.pBufferMemoryBarriers = nullptr;
-			hostDependencyInfo.imageMemoryBarrierCount = 0u;
-			hostDependencyInfo.pImageMemoryBarriers = nullptr;
-
-			vkCmdPipelineBarrier2KHR(cmdBuf->getHandle(), &hostDependencyInfo);
+			cmdBuf->memoryBarrier(
+				VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+				VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 		}
 
 		// Building the AS
@@ -5821,130 +4136,29 @@ void MainApp::buildBlas()
 
 		// Since the scratch buffer is reused across builds, we need a barrier to ensure one build is finished before starting the next one.
 		// The next build writes to the scratch buffer, so the destination access is a write, not a read
-		VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		memoryBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-		memoryBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-		memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-		memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 1u;
-		dependencyInfo.pMemoryBarriers = &memoryBarrier;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = 0u;
-		dependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(cmdBuf->getHandle(), &dependencyInfo);
-
-		// Write compacted size to query number idx.
-		if (doCompaction)
-		{
-			vkCmdWriteAccelerationStructuresPropertiesKHR(
-				cmdBuf->getHandle(), 1, &blas.accelerationStructure->accelerationStuctureKHR,
-				VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, queryPool, idx
-			);
-		}
+		cmdBuf->memoryBarrier(
+			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+			VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
 	}
 
-	// submit and wait
+	// Submit and wait
 	std::vector<VkCommandBufferSubmitInfo> commandBufferSubmitInfos;
-	for (uint32_t idx = 0; idx < allCmdBufs.size(); idx++)
+	commandBufferSubmitInfos.reserve(allCmdBufs.size());
+	for (const auto &commandBuffer : allCmdBufs)
 	{
-		allCmdBufs[idx]->end();
-
-		VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-		commandBufferSubmitInfo.pNext = nullptr;
-		commandBufferSubmitInfo.commandBuffer = allCmdBufs[idx]->getHandle();
-		commandBufferSubmitInfo.deviceMask = 0u;
-
-		commandBufferSubmitInfos.push_back(commandBufferSubmitInfo);
+		commandBuffer->end();
+		commandBufferSubmitInfos.push_back(commandBufferSubmitInfo(commandBuffer->getHandle()));
 	}
 
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+	VkSubmitInfo2 submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
 	submitInfo.pNext = nullptr;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
 	submitInfo.commandBufferInfoCount = to_u32(commandBufferSubmitInfos.size());
 	submitInfo.pCommandBufferInfos = commandBufferSubmitInfos.data();
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
 
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
+	m_graphicsQueue->submit(submitInfo);
+	m_graphicsQueue->waitIdle();
 	allCmdBufs.clear();
 
-	// Compacting all BLAS
-	if (doCompaction)
-	{
-		std::shared_ptr<CommandBuffer> cmdBuf = std::make_shared<CommandBuffer>(asCommandPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-
-		// Get the size result back
-		std::vector<VkDeviceSize> compactSizes(blasCount);
-		vkGetQueryPoolResults(device->getHandle(), queryPool, 0, (uint32_t)compactSizes.size(), compactSizes.size() * sizeof(VkDeviceSize),
-			compactSizes.data(), sizeof(VkDeviceSize), VK_QUERY_RESULT_WAIT_BIT);
-
-
-		// Compacting
-		uint32_t statTotalOriSize{ 0u }, statTotalCompactSize{ 0u };
-		for (uint32_t idx = 0; idx < blasCount; idx++)
-		{
-			// LOGD("Reducing %i, from %d to %d \n", i, originalSizes[i], compactSizes[i]);
-			statTotalOriSize += (uint32_t)originalSizes[idx];
-			statTotalCompactSize += (uint32_t)compactSizes[idx];
-
-			// Creating a compact version of the AS
-			VkAccelerationStructureCreateInfoKHR asCreateInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
-			asCreateInfo.size = compactSizes[idx];
-			asCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-			std::unique_ptr<AccelerationStructure> as = createAccelerationStructure(asCreateInfo);
-
-			// Copy the original BLAS to a compact version
-			VkCopyAccelerationStructureInfoKHR copyInfo{ VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR };
-			copyInfo.src = m_blas[idx].accelerationStructure->accelerationStuctureKHR;
-			copyInfo.dst = as->accelerationStuctureKHR;
-			copyInfo.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-			vkCmdCopyAccelerationStructureKHR(cmdBuf->getHandle(), &copyInfo);
-			// Clean up AS
-			vkDestroyAccelerationStructureKHR(device->getHandle(), m_blas[idx].accelerationStructure->accelerationStuctureKHR, nullptr);
-			m_blas[idx].accelerationStructure.reset();
-			m_blas[idx].accelerationStructure = std::move(as);
-
-			setDebugUtilsObjectName(device->getHandle(), m_blas[idx].accelerationStructure->accelerationStuctureKHR, std::string("BLAS Acceleration Structure #" + std::to_string(idx)));
-			setDebugUtilsObjectName(device->getHandle(), m_blas[idx].accelerationStructure->buffer->getHandle(), std::string("BLAS Acceleration Structure Buffer #" + std::to_string(idx)));
-		}
-
-		// submitandwaitidle
-		cmdBuf->end();
-
-		VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-		commandBufferSubmitInfo.pNext = nullptr;
-		commandBufferSubmitInfo.commandBuffer = cmdBuf->getHandle();
-		commandBufferSubmitInfo.deviceMask = 0u;
-
-		VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-		submitInfo.pNext = nullptr;
-		submitInfo.waitSemaphoreInfoCount = 0u;
-		submitInfo.pWaitSemaphoreInfos = nullptr;
-		submitInfo.commandBufferInfoCount = 1u;
-		submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-		submitInfo.signalSemaphoreInfoCount = 0u;
-		submitInfo.pSignalSemaphoreInfos = nullptr;
-		VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-		vkQueueWaitIdle(m_graphicsQueue->getHandle());
-
-		LOGD(
-			"RT BLAS: reducing from: %u to: %u = %u (%2.2f%s smaller) \n",
-			statTotalOriSize,
-			statTotalCompactSize,
-			statTotalOriSize - statTotalCompactSize,
-			(statTotalOriSize - statTotalCompactSize) / float(statTotalOriSize) * 100.f, "%%"
-		);
-	}
-
-	vkDestroyQueryPool(device->getHandle(), queryPool, nullptr);
 }
 
 void MainApp::buildTlas(bool update)
@@ -6058,7 +4272,7 @@ void MainApp::buildTlas(bool update)
 
 	if (update)
 	{
-		recordGltfBlasRefits(cmdBuf->getHandle());
+		recordGltfBlasRefits(*cmdBuf);
 	}
 
 	m_tlas->flags = m_buildAccelerationStructureFlags;
@@ -6072,47 +4286,24 @@ void MainApp::buildTlas(bool update)
 		m_instBuffer.reset();
 	}
 
-	VkDeviceSize bufferSize{ sizeof(VkAccelerationStructureInstanceKHR) * m_accelerationStructureInstances.size() };
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = bufferSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	m_instBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo, 16u); // As per validation layer, alignment should be at least 16 bytes when geometry.instances.arrayOfPointers is VK_FALSE
-	void *mappedData = stagingBuffer->map();
-	memcpy(mappedData, m_accelerationStructureInstances.data(), static_cast<size_t>(bufferSize));
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
-	copyBufferToBuffer(*stagingBuffer, *m_instBuffer, bufferSize);
+	// As per validation layer, alignment should be at least 16 bytes when geometry.instances.arrayOfPointers is VK_FALSE
+	m_instBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		m_accelerationStructureInstances.data(),
+		instanceDescsSizeInBytes,
+		VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+		16u);
 	setDebugUtilsObjectName(device->getHandle(), m_instBuffer->getHandle(), "Instance Buffer");
 	VkBufferDeviceAddressInfo bufferDeviceAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
 	bufferDeviceAddressInfo.buffer = m_instBuffer->getHandle();
 	VkDeviceAddress instanceAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
 
 	// Make sure the copy of the instance buffer are copied before triggering the acceleration structure build
-	VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-	memoryBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	memoryBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-	memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-	memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-
-	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 1u;
-	dependencyInfo.pMemoryBarriers = &memoryBarrier;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = 0u;
-	dependencyInfo.pImageMemoryBarriers = nullptr;
-
-	vkCmdPipelineBarrier2KHR(cmdBuf->getHandle(), &dependencyInfo);
+	cmdBuf->memoryBarrier(
+		VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
 
 	// Create VkAccelerationStructureGeometryInstancesDataKHR; this wraps a device pointer to the above uploaded instances.
 	VkAccelerationStructureGeometryInstancesDataKHR instancesVk{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR };
@@ -6154,6 +4345,7 @@ void MainApp::buildTlas(bool update)
 	bufferCreateInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	bufferCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
+	VmaAllocationCreateInfo memoryInfo{};
 	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
 	std::unique_ptr<Buffer> scratchBuffer = std::make_unique<Buffer>(*device, bufferCreateInfo, memoryInfo, device->getPhysicalDevice().getAccelerationStructureProperties().minAccelerationStructureScratchOffsetAlignment);
@@ -6174,53 +4366,20 @@ void MainApp::buildTlas(bool update)
 
 	// submitandwaitidle
 	cmdBuf->end();
-
-	VkCommandBufferSubmitInfo commandBufferSubmitInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	commandBufferSubmitInfo.pNext = nullptr;
-	commandBufferSubmitInfo.commandBuffer = cmdBuf->getHandle();
-	commandBufferSubmitInfo.deviceMask = 0u;
-
-	VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	submitInfo.pNext = nullptr;
-	submitInfo.waitSemaphoreInfoCount = 0u;
-	submitInfo.pWaitSemaphoreInfos = nullptr;
-	submitInfo.commandBufferInfoCount = 1u;
-	submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
-	submitInfo.signalSemaphoreInfoCount = 0u;
-	submitInfo.pSignalSemaphoreInfos = nullptr;
-
-	VK_CHECK(vkQueueSubmit2KHR(m_graphicsQueue->getHandle(), 1u, &submitInfo, VK_NULL_HANDLE));
-	vkQueueWaitIdle(m_graphicsQueue->getHandle());
+	cmdBuf->submitAndWait(*m_graphicsQueue);
 }
 
 void MainApp::createRaytracingInstanceBuffers()
 {
 	const auto createStorageBuffer = [&](const void *data, VkDeviceSize dataSize, const std::string &debugName)
 	{
-		const VkDeviceSize bufferSize = std::max<VkDeviceSize>(dataSize, 1ull);
-
-		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-		bufferInfo.size = bufferSize;
-		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-		VmaAllocationCreateInfo memoryInfo{};
-		memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-
-		std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-		void *mappedData = stagingBuffer->map();
-		if (dataSize > 0ull)
-		{
-			memcpy(mappedData, data, static_cast<size_t>(dataSize));
-		}
-		stagingBuffer->unmap();
-		stagingBuffer->flush();
-
-		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-		memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-		std::unique_ptr<Buffer> buffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
-		copyBufferToBuffer(*stagingBuffer, *buffer, bufferSize);
+		std::unique_ptr<Buffer> buffer = Buffer::createDeviceLocal(
+			*device,
+			*m_graphicsQueue,
+			*frameData.commandPools[0],
+			data,
+			dataSize,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		setDebugUtilsObjectName(device->getHandle(), buffer->getHandle(), debugName);
 		return buffer;
 	};
@@ -6292,12 +4451,7 @@ void MainApp::createRaytracingDescriptorLayout()
 
 void MainApp::createRaytracingDescriptorSets()
 {
-	VkDescriptorSetAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	allocateInfo.descriptorPool = m_rtDescPool->getHandle();
-	allocateInfo.descriptorSetCount = 1u;
-	allocateInfo.pSetLayouts = &m_rtDescSetLayout->getHandle();
-
-	raytracingDescriptorSet = std::make_unique<DescriptorSet>(*device, allocateInfo);
+	raytracingDescriptorSet = std::make_unique<DescriptorSet>(*device, *m_rtDescPool, *m_rtDescSetLayout);
 	setDebugUtilsObjectName(device->getHandle(), raytracingDescriptorSet->getHandle(), "rtDescriptorSet");
 
 	VkWriteDescriptorSetAccelerationStructureKHR descASInfo{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
@@ -6317,42 +4471,16 @@ void MainApp::createRaytracingDescriptorSets()
 	outputImageInfo.imageView = outputImageView->getHandle();
 	outputImageInfo.sampler = {};
 
-	VkWriteDescriptorSet writeOutputImage{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeOutputImage.dstSet = raytracingDescriptorSet->getHandle();
-	writeOutputImage.dstBinding = 1u;
-	writeOutputImage.dstArrayElement = 0u;
-	writeOutputImage.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	writeOutputImage.descriptorCount = 1u;
-	writeOutputImage.pImageInfo = &outputImageInfo;
+	const VkDescriptorBufferInfo rtInstanceBufferInfo{ m_rtInstanceBuffer->getHandle(), 0u, std::max<VkDeviceSize>(m_rtInstances.size() * sizeof(RtInstance), sizeof(RtInstance)) };
+	const VkDescriptorBufferInfo gltfPrimitiveBufferInfo{ m_gltfPrimitiveBuffer->getHandle(), 0u, std::max<VkDeviceSize>(m_gltfPrimitiveData.size() * sizeof(GltfRtPrimitive), sizeof(GltfRtPrimitive)) };
 
-	VkDescriptorBufferInfo rtInstanceBufferInfo{};
-	rtInstanceBufferInfo.buffer = m_rtInstanceBuffer->getHandle();
-	rtInstanceBufferInfo.offset = 0ull;
-	rtInstanceBufferInfo.range = std::max<VkDeviceSize>(m_rtInstances.size() * sizeof(RtInstance), sizeof(RtInstance));
-
-	VkWriteDescriptorSet writeRtInstanceBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeRtInstanceBuffer.dstSet = raytracingDescriptorSet->getHandle();
-	writeRtInstanceBuffer.dstBinding = 2u;
-	writeRtInstanceBuffer.dstArrayElement = 0u;
-	writeRtInstanceBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeRtInstanceBuffer.descriptorCount = 1u;
-	writeRtInstanceBuffer.pBufferInfo = &rtInstanceBufferInfo;
-
-	VkDescriptorBufferInfo gltfPrimitiveBufferInfo{};
-	gltfPrimitiveBufferInfo.buffer = m_gltfPrimitiveBuffer->getHandle();
-	gltfPrimitiveBufferInfo.offset = 0ull;
-	gltfPrimitiveBufferInfo.range = std::max<VkDeviceSize>(m_gltfPrimitiveData.size() * sizeof(GltfRtPrimitive), sizeof(GltfRtPrimitive));
-
-	VkWriteDescriptorSet writeGltfPrimitiveBuffer{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeGltfPrimitiveBuffer.dstSet = raytracingDescriptorSet->getHandle();
-	writeGltfPrimitiveBuffer.dstBinding = 3u;
-	writeGltfPrimitiveBuffer.dstArrayElement = 0u;
-	writeGltfPrimitiveBuffer.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writeGltfPrimitiveBuffer.descriptorCount = 1u;
-	writeGltfPrimitiveBuffer.pBufferInfo = &gltfPrimitiveBufferInfo;
-
-	std::array<VkWriteDescriptorSet, 4> writeToDescriptorSets{ writeAccelerationStructure, writeOutputImage, writeRtInstanceBuffer, writeGltfPrimitiveBuffer };
-	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeToDescriptorSets.size()), writeToDescriptorSets.data(), 0, nullptr);
+	raytracingDescriptorSet->update(
+	{
+		writeAccelerationStructure,
+		writeDescriptorImage(raytracingDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outputImageInfo),
+		writeDescriptorBuffer(raytracingDescriptorSet->getHandle(), 2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, rtInstanceBufferInfo),
+		writeDescriptorBuffer(raytracingDescriptorSet->getHandle(), 3u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfPrimitiveBufferInfo)
+	});
 }
 
 // Writes the output image to the descriptor set, Required when changing resolution
@@ -6363,17 +4491,10 @@ void MainApp::updateRaytracingDescriptorSet()
 	outputImageInfo.imageView = outputImageView->getHandle();
 	outputImageInfo.sampler = {};
 
-	VkWriteDescriptorSet writeOutputImage{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeOutputImage.dstSet = raytracingDescriptorSet->getHandle();
-	writeOutputImage.dstBinding = 1u;
-	writeOutputImage.dstArrayElement = 0u;
-	writeOutputImage.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	writeOutputImage.descriptorCount = 1u;
-	writeOutputImage.pImageInfo = &outputImageInfo;
-	writeOutputImage.pBufferInfo = nullptr;
-	writeOutputImage.pTexelBufferView = nullptr;
-
-	vkUpdateDescriptorSets(device->getHandle(), 1, &writeOutputImage, 0, nullptr);
+	raytracingDescriptorSet->update(
+	{
+		writeDescriptorImage(raytracingDescriptorSet->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, outputImageInfo)
+	});
 }
 
 // Pipeline for the ray tracer: raygen, miss, shadow miss, closest hit and any hit
@@ -6506,32 +4627,22 @@ void MainApp::createRaytracingShaderBindingTable()
 	std::vector<uint8_t> shaderHandleStorage(sbtSize);
 	VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(device->getHandle(), pipelines.rayTracing.pipeline->getHandle(), 0, groupCount, to_u32(sbtSize), shaderHandleStorage.data()));
 
-	// Allocate a buffer for storing the SBT
-	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bufferInfo.size = sbtSize;
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	VmaAllocationCreateInfo memoryInfo{};
-	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
-	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo, device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
-	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
-	memoryInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-
-	m_rtSBTBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo, device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
-	setDebugUtilsObjectName(device->getHandle(), m_rtSBTBuffer->getHandle(), "SBT Buffer");
-
-	void *mappedData = stagingBuffer->map();
-	uint8_t *pData = reinterpret_cast<uint8_t *>(mappedData);
+	// Copy the handles into an aligned slot per group, then upload the table
+	std::vector<uint8_t> shaderTable(sbtSize, 0u);
 	for (uint32_t g = 0; g < groupCount; g++)
 	{
-		memcpy(pData, shaderHandleStorage.data() + g * groupHandleSize, groupHandleSize);
-		pData += groupSizeAligned;
+		memcpy(shaderTable.data() + g * groupSizeAligned, shaderHandleStorage.data() + g * groupHandleSize, groupHandleSize);
 	}
-	stagingBuffer->unmap();
-	stagingBuffer->flush();
 
-	copyBufferToBuffer(*stagingBuffer, *m_rtSBTBuffer, sbtSize);
+	m_rtSBTBuffer = Buffer::createDeviceLocal(
+		*device,
+		*m_graphicsQueue,
+		*frameData.commandPools[0],
+		shaderTable.data(),
+		sbtSize,
+		VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
+		device->getPhysicalDevice().getRayTracingPipelineProperties().shaderGroupBaseAlignment);
+	setDebugUtilsObjectName(device->getHandle(), m_rtSBTBuffer->getHandle(), "SBT Buffer");
 }
 
 void MainApp::raytrace()
