@@ -99,6 +99,11 @@ float Application::getCurrentFps() const
 	return fps;
 }
 
+float Application::getUncappedFps() const
+{
+	return 0.0f;
+}
+
 float Application::getDeltaTime() const
 {
 	return deltaTime;

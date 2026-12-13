@@ -73,6 +73,9 @@ public:
 
 	float getCurrentFps() const;
 
+	/* GPU-derived frame rate that excludes presentation limiting; 0 when unavailable */
+	virtual float getUncappedFps() const;
+
 	/* Seconds since the previous step; use this to make per-frame motion independent of the frame rate */
 	float getDeltaTime() const;
 protected:

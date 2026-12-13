@@ -94,7 +94,14 @@ void Platform::createSurface(VkInstance instance)
 
 void Platform::updateWindowTitle(float fps) const
 {
-	window->updateTitle(application->getName() + " [FPS: " + std::to_string(fps) + "]");
+	std::string title = application->getName() + " [FPS: " + std::to_string(static_cast<int>(fps + 0.5f));
+	const float uncappedFps = application->getUncappedFps();
+	if (uncappedFps > 0.0f)
+	{
+		title += " | Uncapped FPS: " + std::to_string(static_cast<int>(uncappedFps + 0.5f));
+	}
+	title += "]";
+	window->updateTitle(title);
 }
 
 void Platform::handleWindowResize(const uint32_t width, const uint32_t height) const

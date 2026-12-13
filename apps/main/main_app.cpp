@@ -424,6 +424,12 @@ MainApp::~MainApp()
 
 	imguiPool.reset();
 
+	if (m_frameTimeQueryPool != VK_NULL_HANDLE)
+	{
+		vkDestroyQueryPool(device->getHandle(), m_frameTimeQueryPool, nullptr);
+		m_frameTimeQueryPool = VK_NULL_HANDLE;
+	}
+
 	device.reset();
 
 	if (m_surface != VK_NULL_HANDLE)
@@ -595,6 +601,8 @@ void MainApp::prepare()
 	m_presentQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
 	m_transferQueue = device->getQueue(to_u32(desiredQueueFamilyIndex), 0u);
 
+	createFrameTimeQueryPool();
+
 	createSwapchain();
 	createCommandPools();
 	createCommandBuffers();
@@ -681,6 +689,12 @@ void MainApp::update()
 	}
 	imagesInFlight[swapchainImageIndex] = frameData.inFlightFences[currentFrame];
 
+	readFrameTime();
+
+	// Measure the work done after the acquire wait and before presentation, so the title can report both the
+	// presented rate and an estimate of what the renderer could sustain without the presentation cap.
+	const auto frameWorkStart = std::chrono::steady_clock::now();
+
 	// Maintain the deltaTime for both frames in flight
 	if (currentFrame == 0)
 	{
@@ -732,6 +746,12 @@ void MainApp::update()
 
 	// Begin command buffer for offscreen pass
 	frameData.commandBuffers[currentFrame][0]->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+
+	if (m_frameTimeQueryPool != VK_NULL_HANDLE)
+	{
+		vkCmdResetQueryPool(frameData.commandBuffers[currentFrame][0]->getHandle(), m_frameTimeQueryPool, to_u32(currentFrame) * 2u, 2u);
+		vkCmdWriteTimestamp(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_frameTimeQueryPool, to_u32(currentFrame) * 2u);
+	}
 
 	// The depth image is shared by both frames in flight and every render pass clears it, so discard its previous contents
 	// and order the layout transition after all of the work submitted before this frame, including the previous frame's depth store
@@ -983,6 +1003,11 @@ void MainApp::update()
 	// Keep the remembered jitter in sync with the image that was just stored as history
 	previousTaaJitter = postProcessPushConstants.currentJitter;
 
+	if (m_frameTimeQueryPool != VK_NULL_HANDLE)
+	{
+		vkCmdWriteTimestamp(frameData.commandBuffers[currentFrame][2]->getHandle(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_frameTimeQueryPool, to_u32(currentFrame) * 2u + 1u);
+	}
+
 	// End command buffer for copy operations
 	frameData.commandBuffers[currentFrame][2]->end();
 
@@ -1013,6 +1038,9 @@ void MainApp::update()
 	presentInfo.pSwapchains = swapchains.data();
 
 	presentInfo.pImageIndices = &swapchainImageIndex;
+
+	const double frameWorkSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - frameWorkStart).count();
+	updateUncappedFps(frameWorkSeconds);
 
 	result = vkQueuePresentKHR(m_presentQueue->getHandle(), &presentInfo);
 	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
@@ -3201,6 +3229,74 @@ void MainApp::setupNodeDescriptorSet(vulkr::gltf::Node *node, Buffer *morphTarge
 	{
 		setupNodeDescriptorSet(child, morphTargetBuffer);
 	}
+}
+
+void MainApp::createFrameTimeQueryPool()
+{
+	const VkPhysicalDeviceProperties &properties = device->getPhysicalDevice().getProperties();
+	m_timestampPeriod = properties.limits.timestampPeriod;
+	m_timestampValidBits = device->getPhysicalDevice().getQueueFamilyProperties()[m_graphicsQueue->getFamilyIndex()].timestampValidBits;
+	if (m_timestampPeriod <= 0.0f || m_timestampValidBits == 0u)
+	{
+		return;
+	}
+
+	VkQueryPoolCreateInfo queryPoolInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+	queryPoolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+	queryPoolInfo.queryCount = maxFramesInFlight * 2u;
+	VK_CHECK(vkCreateQueryPool(device->getHandle(), &queryPoolInfo, nullptr, &m_frameTimeQueryPool));
+}
+
+void MainApp::readFrameTime()
+{
+	if (m_frameTimeQueryPool == VK_NULL_HANDLE || frameCounter < maxFramesInFlight)
+	{
+		return;
+	}
+
+	uint64_t timestamps[2]{};
+	const VkResult result = vkGetQueryPoolResults(
+		device->getHandle(),
+		m_frameTimeQueryPool,
+		to_u32(currentFrame) * 2u,
+		2u,
+		sizeof(timestamps),
+		timestamps,
+		sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT);
+	if (result != VK_SUCCESS)
+	{
+		return;
+	}
+
+	const uint64_t mask = m_timestampValidBits >= 64u ? ~0ull : ((1ull << m_timestampValidBits) - 1ull);
+	const uint64_t start = timestamps[0] & mask;
+	const uint64_t end = timestamps[1] & mask;
+	const uint64_t ticks = (end - start) & mask;
+	if (ticks == 0u)
+	{
+		return;
+	}
+
+	const double gpuFrameSeconds = static_cast<double>(ticks) * m_timestampPeriod * 1.0e-9;
+	m_gpuFrameSeconds = m_gpuFrameSeconds > 0.0 ? m_gpuFrameSeconds * 0.85 + gpuFrameSeconds * 0.15 : gpuFrameSeconds;
+}
+
+void MainApp::updateUncappedFps(double cpuFrameSeconds)
+{
+	const double frameSeconds = std::max(cpuFrameSeconds, m_gpuFrameSeconds);
+	if (frameSeconds <= 0.0)
+	{
+		return;
+	}
+
+	const float instantFps = static_cast<float>(1.0 / frameSeconds);
+	m_uncappedFps = m_uncappedFps > 0.0f ? m_uncappedFps * 0.85f + instantFps * 0.15f : instantFps;
+}
+
+float MainApp::getUncappedFps() const
+{
+	return m_uncappedFps;
 }
 
 void MainApp::createSemaphoreAndFencePools()

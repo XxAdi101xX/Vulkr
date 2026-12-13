@@ -410,6 +410,8 @@ public:
 
 	virtual void update() override;
 
+	virtual float getUncappedFps() const override;
+
 	virtual void recreateSwapchain() override;
 
 	virtual void handleInputEvents(const InputEvent &inputEvent) override;
@@ -558,6 +560,12 @@ private:
 	size_t currentFrame{ 0 };
 	uint64_t frameCounter{ 0 };
 
+	VkQueryPool m_frameTimeQueryPool{ VK_NULL_HANDLE };
+	float m_timestampPeriod{ 0.0f };
+	uint32_t m_timestampValidBits{ 0u };
+	double m_gpuFrameSeconds{ 0.0 };
+	float m_uncappedFps{ 0.0f };
+
 	uint32_t getHistoryWriteIndex() const { return static_cast<uint32_t>(frameCounter % taaFrameCount); }
 	// The previous frame wrote this slot; TAA reads it before the current slot is overwritten
 	uint32_t getHistoryReadIndex() const { return static_cast<uint32_t>((frameCounter + maxFramesInFlight) % taaFrameCount); }
@@ -674,6 +682,9 @@ private:
 	uint64_t getGltfModelIndex(const std::string &name);
 	void createSceneInstances();
 	void createSemaphoreAndFencePools();
+	void createFrameTimeQueryPool();
+	void readFrameTime();
+	void updateUncappedFps(double cpuFrameSeconds);
 	void setupSynchronizationObjects();
 	void setupTimer();
 	void initializeHaltonSequenceArray();
