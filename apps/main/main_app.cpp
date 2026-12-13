@@ -748,7 +748,8 @@ void MainApp::update()
 	animateWusonInstances();
 	updateGltfAnimations(getDeltaTime());
 	dataUpdatePerFrame();
-	if (activeRenderingTechnique != RenderingTechnique::RAY_TRACING)
+	const bool rasterizedRenderingTechnique = activeRenderingTechnique == RenderingTechnique::FORWARD || activeRenderingTechnique == RenderingTechnique::DEFERRED;
+	if (rasterizedRenderingTechnique)
 	{
 		updateShadowData();
 	}
@@ -837,7 +838,7 @@ void MainApp::update()
 		VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
 		sceneStage, VK_ACCESS_2_SHADER_READ_BIT);
 
-	if (activeRenderingTechnique != RenderingTechnique::RAY_TRACING)
+	if (rasterizedRenderingTechnique && !shadowMapsDisabled)
 	{
 		renderShadowMaps();
 	}
@@ -1177,6 +1178,7 @@ void MainApp::drawImGuiInterface()
 			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, static_cast<int>(RenderingTechnique::DEFERRED));
 
 			changed |= ImGui::Checkbox("Temporal anti-aliasing enabled (Forward rendering only)", &temporalAntiAliasingEnabled);
+			changed |= ImGui::Checkbox("Disable CSM and point-light shadow maps", &shadowMapsDisabled);
 			if (changed)
 			{
 				activeRenderingTechnique = static_cast<RenderingTechnique>(selectedRenderingTechnique);
@@ -1607,6 +1609,12 @@ void MainApp::dataUpdatePerFrame()
 void MainApp::updateShadowData()
 {
 	shadowData = ShadowData{};
+	shadowData.shadowFlags.x = shadowMapsDisabled ? 0.0f : 1.0f;
+	if (shadowMapsDisabled)
+	{
+		shadowDataBuffers[currentFrame]->update(&shadowData, sizeof(ShadowData));
+		return;
+	}
 
 	const Camera &camera = *cameraController->getCamera();
 	const glm::vec3 cameraPosition = camera.getPosition();

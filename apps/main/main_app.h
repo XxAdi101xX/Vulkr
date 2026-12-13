@@ -104,6 +104,11 @@ constexpr uint32_t shadowCascadeSize{ 2048u };
 constexpr uint32_t maxPointShadowLights{ 4u };
 constexpr uint32_t pointShadowFaceCount{ 6u };
 constexpr uint32_t pointShadowMapSize{ 256u };
+#ifdef VULKR_DEBUG
+constexpr bool disableShadowMapsByDefault{ true };
+#else
+constexpr bool disableShadowMapsByDefault{ false };
+#endif
 
 #ifdef VULKR_DEBUG
 constexpr uint32_t particlesPerAttractor{ 64u };
@@ -162,6 +167,7 @@ struct ShadowData
 	alignas(16) glm::vec4 cascadeParams; // x depth bias, y normal bias, z texel size, w PCSS light size
 	alignas(16) glm::vec4 pointLightPosition[maxPointShadowLights]; // xyz position, w PCSS light size
 	alignas(16) glm::vec4 pointLightParams[maxPointShadowLights]; // x near, y far, z depth bias, w texel size
+	alignas(16) glm::vec4 shadowFlags; // x = 1 when shadow sampling is enabled
 };
 
 struct ShadowPushConstants
@@ -171,7 +177,7 @@ struct ShadowPushConstants
 	int materialIndex;
 	int padding[3];
 };
-static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) * sizeof(glm::mat4) + (2u + 2u * maxPointShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
+static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) * sizeof(glm::mat4) + (3u + 2u * maxPointShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
 static_assert(sizeof(ShadowPushConstants) == 96u, "ShadowPushConstants must match the shadow shaders");
 
 struct ObjInstance
@@ -616,6 +622,7 @@ private:
 
 	RenderingTechnique activeRenderingTechnique{ RenderingTechnique::FORWARD };
 	bool temporalAntiAliasingEnabled{ false };
+	bool shadowMapsDisabled{ disableShadowMapsByDefault };
 
 	RasterizationPushConstants rasterizationPushConstants;
 	RaytracingPushConstants raytracingPushConstants;

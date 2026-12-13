@@ -39,6 +39,7 @@ struct ShadowData
 	vec4 cascadeParams; // x depth bias, y normal bias, z texel size, w PCSS light size
 	vec4 pointLightPosition[MAX_POINT_SHADOW_LIGHTS]; // xyz position, w PCSS light size
 	vec4 pointLightParams[MAX_POINT_SHADOW_LIGHTS]; // x near, y far, z depth bias, w texel size
+	vec4 shadowFlags; // x = 1 when shadow sampling is enabled
 };
 
 layout(std140, set = 0, binding = 2) uniform ShadowBuffer
@@ -149,6 +150,11 @@ float samplePointShadow(vec3 worldPos, vec3 normal, int shadowSlot)
 
 float shadowVisibility(const LightData light, vec3 worldPos, vec3 normal, float viewDepth)
 {
+	if (shadowData.shadowFlags.x != 1.0)
+	{
+		return 1.0;
+	}
+
 	if (light.type == 0)
 	{
 		return samplePointShadow(worldPos, normal, light.shadowInfo.x);
