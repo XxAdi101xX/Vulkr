@@ -152,9 +152,9 @@ struct Mesh
 	BoundingBox aabb;
 	struct UniformBuffer
 	{
-		std::unique_ptr<vulkr::Buffer> buffer;
-		VkDescriptorBufferInfo descriptor;
-		VkDescriptorSet descriptorSet; // Will be filled in in the vulkr.cpp code
+		std::vector<std::unique_ptr<vulkr::Buffer>> buffers;
+		std::vector<VkDescriptorBufferInfo> descriptors;
+		std::vector<VkDescriptorSet> descriptorSets; // Will be filled in in the vulkr.cpp code, one per frame in flight
 	} uniformBuffer;
 	struct UniformBlock
 	{
@@ -166,7 +166,7 @@ struct Mesh
 		glm::vec4 morphWeights[MAX_MORPH_TARGETS / 4]{};
 		uint32_t morphTargetCount{ 0u };
 	} uniformBlock;
-	Mesh(Device *device, glm::mat4 matrix);
+	Mesh(Device *device, glm::mat4 matrix, uint32_t framesInFlight);
 	~Mesh();
 	void setBoundingBox(glm::vec3 min, glm::vec3 max);
 };
@@ -199,7 +199,7 @@ struct Node
 	glm::mat4 cachedMatrix{ glm::mat4(1.0f) };
 	glm::mat4 localMatrix();
 	glm::mat4 getMatrix();
-	void update();
+	void update(uint32_t frameIndex);
 	~Node();
 };
 
@@ -244,6 +244,7 @@ struct Animation
 struct SceneAsset
 {
 	Device *device;
+	uint32_t framesInFlight{ 2u };
 
 	struct Vertex
 	{
@@ -307,12 +308,12 @@ struct SceneAsset
 	void loadTextureSamplers(const tg3_model &gltfModel);
 	void loadMaterials(const tg3_model &gltfModel);
 	void loadAnimations(const tg3_model &gltfModel);
-	void loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale = 1.0f);
+	void loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale = 1.0f, uint32_t framesInFlight = 2u);
 	void drawNode(Node *node, VkCommandBuffer commandBuffer);
 	void draw(VkCommandBuffer commandBuffer);
 	void calculateBoundingBox(Node *node, Node *parent);
 	void getSceneDimensions();
-	void updateAnimation(uint32_t index, float time);
+	void updateAnimation(uint32_t index, float time, uint32_t frameIndex);
 	Node *findNode(Node *parent, uint32_t index);
 	Node *nodeFromIndex(uint32_t index);
 };

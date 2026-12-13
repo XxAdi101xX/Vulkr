@@ -77,6 +77,8 @@
 namespace vulkr
 {
 
+// Every mutable render target, buffer, descriptor set and acceleration structure is duplicated per frame, so
+// update() only waits for the slot it is reusing. Two resources keep FIFO acquire/present cycling.
 constexpr uint32_t maxFramesInFlight{ 2u };
 
 /*
@@ -471,7 +473,6 @@ private:
 	std::unique_ptr<DescriptorPool> descriptorPool;
 	std::unique_ptr<DescriptorPool> imguiPool;
 
-	std::unique_ptr<ImageView> depthImageView{ nullptr };
 	std::unique_ptr<Sampler> textureSampler{ nullptr };
 	std::unique_ptr<Sampler> gBufferSampler{ nullptr };
 	std::unique_ptr<Sampler> taaSampler{ nullptr }; // Linear filtering, clamped to edge; used to reproject the TAA history
@@ -511,43 +512,42 @@ private:
 	std::vector<VkClearValue> geometryBufferFramebufferClearValues;
 	std::vector<VkClearValue> deferredShadingFramebufferClearValues;
 
-	// Buffers
-	std::unique_ptr<Buffer> lightBuffer;
-	std::unique_ptr<Buffer> cameraBuffer;
-	std::unique_ptr<Buffer> previousFrameCameraBuffer;
+	// Per-frame buffers (indexed by currentFrame)
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> lightBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> cameraBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> previousFrameCameraBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> objInstanceBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> previousFrameObjInstanceBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> particleBuffers;
+	// Setup-only buffers
 	std::unique_ptr<Buffer> gltfInstanceBuffer;
-	std::unique_ptr<Buffer> objInstanceBuffer;
-	std::unique_ptr<Buffer> previousFrameObjInstanceBuffer;
-	std::unique_ptr<Buffer> particleBuffer;
 	std::unique_ptr<Buffer> gltfMaterialsBuffer;
 
 	std::vector<GltfMaterial> allGltfMaterials{};
 
-	// Main output image view; this image will be copied over to the swapchain image after all of the rendering logic is completed
-	std::unique_ptr<ImageView> outputImageView;
+	// Per-frame render targets and history (indexed by currentFrame)
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> outputImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> postProcessImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> historyImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> velocityImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> positionImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> normalImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> uv0ImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> uv1ImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> color0ImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> materialIndexImageViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> depthImageViews;
 
-	// TAA related textures
-	std::unique_ptr<ImageView> postProcessImageView;
-	std::unique_ptr<ImageView> historyImageView;
-	std::unique_ptr<ImageView> velocityImageView;
-
-	// Deferred shading geometry buffers
-	std::unique_ptr<ImageView> positionImageView;
-	std::unique_ptr<ImageView> normalImageView;
-	std::unique_ptr<ImageView> uv0ImageView;
-	std::unique_ptr<ImageView> uv1ImageView;
-	std::unique_ptr<ImageView> color0ImageView;
-	std::unique_ptr<ImageView> materialIndexImageView;
-
-	// Descriptor sets
-	std::unique_ptr<DescriptorSet> globalDescriptorSet;
-	std::unique_ptr<DescriptorSet> objectDescriptorSet;
-	std::unique_ptr<DescriptorSet> postProcessingDescriptorSet;
-	std::unique_ptr<DescriptorSet> taaDescriptorSet;
-	std::unique_ptr<DescriptorSet> particleComputeDescriptorSet;
+	// Per-frame descriptor sets (indexed by currentFrame)
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> globalDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> objectDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> postProcessingDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> taaDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> particleComputeDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> raytracingDescriptorSets;
+	std::array<std::unique_ptr<DescriptorSet>, maxFramesInFlight> geometryBufferDescriptorSets;
+	// Shared descriptor sets
 	std::unique_ptr<DescriptorSet> textureDescriptorSet; // This is currently only read by shaders
-	std::unique_ptr<DescriptorSet> raytracingDescriptorSet;
-	std::unique_ptr<DescriptorSet> geometryBufferDescriptorSet; // Although this says geometry buffers, they're actually filled with ImageView rather than Buffer
 	std::unique_ptr<DescriptorSet> allGltfMaterialSamplersDescriptorSet;
 	std::unique_ptr<DescriptorSet> gltfMaterialDescriptorSet;
 
@@ -672,10 +672,13 @@ private:
 	void initializeBufferData();
 
 	// Raytracing member variables
-	std::vector<BlasEntry> m_blas; // Vector containing all the BLASes built in buildBlas (and referenced by the TLAS); OBJ BLASes first, then glTF node-mesh BLASes
-	std::unique_ptr<Tlas> m_tlas; // Top-level acceleration structure
-	std::vector<VkAccelerationStructureInstanceKHR> m_accelerationStructureInstances;
-	std::unique_ptr<Buffer> m_instBuffer; // Instance buffer containing the matrices and BLAS ids
+	std::vector<BlasEntry> m_blas; // Static BLASes plus per-frame BLASes for deformed meshes
+	std::array<std::unique_ptr<Tlas>, maxFramesInFlight> m_tlases;
+	std::array<std::vector<VkAccelerationStructureInstanceKHR>, maxFramesInFlight> m_accelerationStructureInstances;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> m_instBuffers; // Instance buffer containing the matrices and BLAS ids
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> m_tlasScratchBuffers; // Scratch memory reused by every TLAS rebuild
+	std::array<VkDeviceAddress, maxFramesInFlight> m_tlasScratchAddresses{};
+	std::array<VkDeviceAddress, maxFramesInFlight> m_tlasInstanceAddresses{};
 
 	// glTF ray tracing data. The TLAS instance custom index selects a record in m_rtInstances.
 	struct GltfBlasEntry
@@ -685,26 +688,26 @@ private:
 		uint32_t primitiveBase;
 		vulkr::gltf::Node *node;
 	};
-	std::vector<GltfBlasEntry> m_gltfBlasEntries;
-	std::vector<GltfRtPrimitive> m_gltfPrimitiveData;
-	std::vector<RtInstance> m_rtInstances;
-	std::unique_ptr<Buffer> m_rtInstanceBuffer;
-	std::unique_ptr<Buffer> m_gltfPrimitiveBuffer;
+	std::array<std::vector<GltfBlasEntry>, maxFramesInFlight> m_gltfBlasEntries;
+	std::array<std::vector<GltfRtPrimitive>, maxFramesInFlight> m_gltfPrimitiveData;
+	std::array<std::vector<RtInstance>, maxFramesInFlight> m_rtInstances;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> m_rtInstanceBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> m_gltfPrimitiveBuffers;
 
 	// Per-node mesh whose vertices are deformed (skinned/morph) every frame. Each entry owns a
-	// host-visible copy of the model's vertex buffer and its BLAS is refitted after each update.
+	// host-visible vertex buffer and a BLAS per frame, refitted after each update.
 	struct GltfDynamicMesh
 	{
 		uint32_t modelIndex{ 0 };
-		uint32_t blasIndex{ 0 };
 		vulkr::gltf::Node *node{ nullptr };
-		std::unique_ptr<Buffer> vertexBuffer;
-		VkDeviceAddress vertexAddress{ 0 };
+		std::array<uint32_t, maxFramesInFlight> blasIndices{};
+		std::array<std::unique_ptr<Buffer>, maxFramesInFlight> vertexBuffers;
+		std::array<VkDeviceAddress, maxFramesInFlight> vertexAddresses{};
 		std::vector<vulkr::gltf::SceneAsset::Vertex> deformedVertices;
-		std::vector<const VkAccelerationStructureBuildRangeInfoKHR *> buildRangeOffsets;
+		std::array<std::vector<const VkAccelerationStructureBuildRangeInfoKHR *>, maxFramesInFlight> buildRangeOffsets;
 	};
 	std::vector<GltfDynamicMesh> m_gltfDynamicMeshes;
-	std::unique_ptr<Buffer> m_gltfDynamicScratchBuffer;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> m_gltfDynamicScratchBuffers;
 
 	// Source for refreshing a TLAS instance transform every frame
 	struct TlasInstanceSource
@@ -726,7 +729,7 @@ private:
 	// Raytracing helpers
 	VkDeviceAddress getBlasDeviceAddress(uint64_t blasId);
 	BlasInput objectToVkGeometryKHR(size_t objModelIndex);
-	BlasInput gltfNodeToVkGeometryKHR(uint32_t gltfModelIndex, vulkr::gltf::Node *node, VkDeviceAddress vertexAddress);
+	BlasInput gltfNodeToVkGeometryKHR(uint32_t gltfModelIndex, vulkr::gltf::Node *node, VkDeviceAddress vertexAddress, uint32_t frameIndex);
 	bool gltfNodeNeedsDeformation(const vulkr::gltf::Node *node) const;
 	void updateGltfRtDeformation();
 	void recordGltfBlasRefits(CommandBuffer &commandBuffer);
@@ -734,7 +737,9 @@ private:
 
 	// Raytracing core subroutines
 	void buildBlas();
-	void buildTlas(bool update);
+	void buildTlas();
+	void updateTlasInstances();
+	void recordTlasBuild(CommandBuffer &commandBuffer);
 	void createRaytracingInstanceBuffers();
 
 	void createRaytracingDescriptorPool();

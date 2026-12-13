@@ -1193,7 +1193,7 @@ void Primitive::setBoundingBox(glm::vec3 min, glm::vec3 max)
 }
 
 // Mesh
-Mesh::Mesh(vulkr::Device *device, glm::mat4 matrix)
+Mesh::Mesh(vulkr::Device *device, glm::mat4 matrix, uint32_t framesInFlight)
 {
 	this->device = device;
 	this->uniformBlock.matrix = matrix;
@@ -1208,15 +1208,21 @@ Mesh::Mesh(vulkr::Device *device, glm::mat4 matrix)
 	VmaAllocationCreateInfo memoryInfo{};
 	memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
 
-	uniformBuffer.buffer = std::make_unique<vulkr::Buffer>(*device, bufferInfo, memoryInfo);
-	uniformBuffer.buffer->update(&uniformBlock, bufferSize);
+	uniformBuffer.buffers.resize(framesInFlight);
+	uniformBuffer.descriptors.resize(framesInFlight);
+	uniformBuffer.descriptorSets.resize(framesInFlight, VK_NULL_HANDLE);
 
-	uniformBuffer.descriptor = { uniformBuffer.buffer->getHandle(), 0, sizeof(uniformBlock) };
+	for (uint32_t frame = 0; frame < framesInFlight; ++frame)
+	{
+		uniformBuffer.buffers[frame] = std::make_unique<vulkr::Buffer>(*device, bufferInfo, memoryInfo);
+		uniformBuffer.buffers[frame]->update(&uniformBlock, bufferSize);
+		uniformBuffer.descriptors[frame] = { uniformBuffer.buffers[frame]->getHandle(), 0, sizeof(uniformBlock) };
+	}
 };
 
 Mesh::~Mesh()
 {
-	uniformBuffer.buffer.reset();
+	uniformBuffer.buffers.clear();
 	for (Primitive *p : primitives)
 	{
 		delete p;
@@ -1262,7 +1268,7 @@ glm::mat4 Node::getMatrix()
 	}
 }
 
-void Node::update()
+void Node::update(uint32_t frameIndex)
 {
 	useCachedMatrix = false;
 	if (mesh)
@@ -1282,24 +1288,24 @@ void Node::update()
 				mesh->uniformBlock.jointMatrix[i] = jointMat;
 			}
 			mesh->uniformBlock.jointcount = static_cast<uint32_t>(numJoints);
-			mesh->uniformBuffer.buffer->update(&mesh->uniformBlock, sizeof(mesh->uniformBlock));
+			mesh->uniformBuffer.buffers[frameIndex]->update(&mesh->uniformBlock, sizeof(mesh->uniformBlock));
 		}
 		else
 		{
 			mesh->uniformBlock.matrix = m;
-			mesh->uniformBuffer.buffer->update(&m, sizeof(m));
+			mesh->uniformBuffer.buffers[frameIndex]->update(&m, sizeof(m));
 
 			if (mesh->uniformBlock.morphTargetCount > 0)
 			{
 				const size_t morphWeightOffset = reinterpret_cast<const uint8_t *>(&mesh->uniformBlock.morphWeights) - reinterpret_cast<const uint8_t *>(&mesh->uniformBlock);
-				mesh->uniformBuffer.buffer->update(mesh->uniformBlock.morphWeights, sizeof(mesh->uniformBlock.morphWeights), morphWeightOffset);
+				mesh->uniformBuffer.buffers[frameIndex]->update(mesh->uniformBlock.morphWeights, sizeof(mesh->uniformBlock.morphWeights), morphWeightOffset);
 			}
 		}
 	}
 
 	for (auto &child : children)
 	{
-		child->update();
+		child->update(frameIndex);
 	}
 }
 
@@ -1563,7 +1569,7 @@ void SceneAsset::loadNode(vulkr::gltf::Node *parent, const tg3_node &node, uint3
 	if (node.mesh > -1 && static_cast<uint32_t>(node.mesh) < model.meshes_count)
 	{
 		const tg3_mesh &mesh = model.meshes[node.mesh];
-		Mesh *newMesh = new Mesh(device, newNode->matrix);
+		Mesh *newMesh = new Mesh(device, newNode->matrix, framesInFlight);
 
 		if (mesh.primitives_count > 0 && mesh.primitives[0].targets_count > MAX_MORPH_TARGETS)
 		{
@@ -2189,10 +2195,11 @@ void SceneAsset::loadAnimations(const tg3_model &gltfModel)
 	}
 }
 
-void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale)
+void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr::CommandPool *commandPool, VkQueue transferQueue, float scale, uint32_t framesInFlight)
 {
 	(void)scale;
 	this->device = device;
+	this->framesInFlight = framesInFlight;
 
 	const size_t separator = filename.find_last_of("/\\");
 	filePath = separator == std::string::npos ? std::string(".") : filename.substr(0, separator);
@@ -2285,7 +2292,10 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 		if (node->mesh)
 		{
 			node->mesh->uniformBlock.index = meshIndex++;
-			node->update();
+			for (uint32_t frame = 0u; frame < framesInFlight; ++frame)
+			{
+				node->update(frame);
+			}
 		}
 	}
 
@@ -2513,7 +2523,7 @@ void SceneAsset::getSceneDimensions()
 	aabb[3][2] = dimensions.min[2];
 }
 
-void SceneAsset::updateAnimation(uint32_t index, float time)
+void SceneAsset::updateAnimation(uint32_t index, float time, uint32_t frameIndex)
 {
 	if (animations.empty())
 	{
@@ -2567,7 +2577,7 @@ void SceneAsset::updateAnimation(uint32_t index, float time)
 	{
 		for (auto &node : nodes)
 		{
-			node->update();
+			node->update(frameIndex);
 		}
 	}
 }
