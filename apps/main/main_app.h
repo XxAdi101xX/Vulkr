@@ -241,7 +241,7 @@ struct RasterizationPushConstants
 struct RaytracingPushConstants
 {
 	int lightCount{ 0 };
-	int frameSinceViewChange{ -1 }; // TODO not used
+	int frameSinceViewChange{ -1 };
 };
 
 struct TaaPushConstants
@@ -436,7 +436,7 @@ private:
 	Queue *m_graphicsQueue{ VK_NULL_HANDLE };
 	Queue *m_computeQueue{ VK_NULL_HANDLE };
 	Queue *m_presentQueue{ VK_NULL_HANDLE };
-	Queue *m_transferQueue{ VK_NULL_HANDLE }; // TODO: currently unused in code
+	Queue *m_transferQueue{ VK_NULL_HANDLE };
 	uint32_t m_workGroupSize;
 
 	std::unique_ptr<Swapchain> swapchain{ nullptr };

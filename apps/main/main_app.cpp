@@ -753,8 +753,8 @@ void MainApp::update()
 		vkCmdWriteTimestamp(frameData.commandBuffers[currentFrame][0]->getHandle(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_frameTimeQueryPool, to_u32(currentFrame) * 2u);
 	}
 
-	// The depth image is shared by both frames in flight and every render pass clears it, so discard its previous contents
-	// and order the layout transition after all of the work submitted before this frame, including the previous frame's depth store
+	// The depth image is cleared by every render pass, so discard its previous contents and order the layout transition
+	// after all of the work submitted before this frame, including the previous frame's depth store
 	VkImageAspectFlags depthAspectMask = isDepthStencilFormat(depthImageViews[currentFrame]->getFormat())
 		? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
 		: VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -1541,13 +1541,13 @@ void MainApp::dataUpdatePerFrame()
 			resetFrameSinceViewChange();
 		}
 		taaPushConstants.frameSinceViewChange += 1;
-		raytracingPushConstants.frameSinceViewChange += 1; // TODO remove; unused
+		raytracingPushConstants.frameSinceViewChange += 1;
 	}
 	else
 	{
 		taaPushConstants.frameSinceViewChange = 0;
 		taaPushConstants.jitter = glm::vec2(0.0f);
-		raytracingPushConstants.frameSinceViewChange = 0; // TODO remove; unused
+		raytracingPushConstants.frameSinceViewChange = 0;
 	}
 }
 
@@ -1728,8 +1728,8 @@ void MainApp::createMainRenderPass()
 	std::vector<Attachment> attachments;
 	// The post processing pass samples the output image, so it has to stay in the general layout for both the
 	// rasterization and raytracing paths instead of the optimal color attachment layout.
-	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(outputImageViews[currentFrame]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(velocityImageViews[currentFrame]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(velocityImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	addAttachment(attachments, mainRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	mainRenderPass.subpasses.emplace_back(
@@ -1824,12 +1824,12 @@ void MainApp::createMrtGeometryBufferRenderPass()
 	// All G-buffer targets are cleared, written by the geometry pass and then sampled by the deferred shading pass
 	const VkImageLayout initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	const VkImageLayout finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(positionImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(normalImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv0ImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv1ImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(color0ImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(materialIndexImageViews[currentFrame]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(positionImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(normalImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv1ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(color0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(materialIndexImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	addAttachment(attachments, mrtGeometryBufferRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	mrtGeometryBufferRenderPass.subpasses.emplace_back(
@@ -1856,7 +1856,7 @@ void MainApp::createMrtGeometryBufferRenderPass()
 void MainApp::createDeferredShadingRenderPass()
 {
 	std::vector<Attachment> attachments;
-	addAttachment(attachments, deferredShadingRenderPass.colorAttachments, createColorAttachment(outputImageViews[currentFrame]->getFormat(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	addAttachment(attachments, deferredShadingRenderPass.colorAttachments, createColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	addAttachment(attachments, deferredShadingRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
 	deferredShadingRenderPass.subpasses.emplace_back(
@@ -2531,7 +2531,7 @@ void MainApp::createCommandPools()
 
 void MainApp::createCommandBuffers()
 {
-	if (commandBufferCountForFrame != 4) LOGEANDABORT("commandBufferCountForFrame should be 4");
+	static_assert(commandBufferCountForFrame == 4u, "Command buffer roles assume four command buffers per frame");
 
 	for (uint32_t i = 0; i < maxFramesInFlight; ++i)
 	{
@@ -3692,7 +3692,7 @@ void MainApp::initializeImGui()
 
 void MainApp::resetFrameSinceViewChange()
 {
-	raytracingPushConstants.frameSinceViewChange = -1; // TODO remove
+	raytracingPushConstants.frameSinceViewChange = -1;
 	taaPushConstants.frameSinceViewChange = -1;
 }
 

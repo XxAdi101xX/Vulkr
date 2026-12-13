@@ -1553,7 +1553,7 @@ void FluidSimulation::createCommandPools()
 
 void FluidSimulation::createCommandBuffers()
 {
-	if (commandBufferCountForFrame != 3) LOGEANDABORT("commandBufferCountForFrame should be 3");
+	static_assert(commandBufferCountForFrame == 3u, "Command buffer roles assume three command buffers per frame");
 
 	for (uint32_t i = 0; i < maxFramesInFlight; ++i)
 	{

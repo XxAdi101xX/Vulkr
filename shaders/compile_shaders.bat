@@ -20,7 +20,6 @@
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 ray_tracing/raytrace.rchit -o spv/ray_tracing/raytrace.rchit.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 ray_tracing/raytrace.rahit -o spv/ray_tracing/raytrace.rahit.spv -g
 
-%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 animate.comp -o spv/animate.comp.spv -g
 
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 particle_system/particleCalculate.comp -o spv/particle_system/particleCalculate.comp.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 particle_system/particleIntegrate.comp -o spv/particle_system/particleIntegrate.comp.spv -g
