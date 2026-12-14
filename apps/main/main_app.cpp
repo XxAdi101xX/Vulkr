@@ -239,6 +239,71 @@ VertexInputState createObjShadowVertexInputState()
 	return state;
 }
 
+// Shared shadow-camera culling. The same six-plane test is used for both shadow representations:
+//   - CSM: viewProj is one cascade's orthographic light matrix, so the frustum is that cascade's light-space box.
+//   - Point cube maps: viewProj is one 90-degree perspective face matrix, so the frustum is that cube face's cone.
+// Culling therefore happens per cascade for directional lights and per cube face for point lights.
+using ShadowFrustum = std::array<glm::vec4, 6>;
+
+glm::vec4 normalizedPlane(const glm::vec4 &plane)
+{
+	const float length = glm::length(glm::vec3(plane));
+	return length > 0.0f ? plane / length : plane;
+}
+
+// Extracts the six clip planes from a Vulkan zero-to-one depth projection. Callers pass either a CSM
+// cascade's orthographic light matrix or a point-light cube face's perspective matrix.
+ShadowFrustum createShadowFrustum(const glm::mat4 &viewProj)
+{
+	const glm::mat4 rows = glm::transpose(viewProj);
+	const glm::vec4 row0 = rows[0];
+	const glm::vec4 row1 = rows[1];
+	const glm::vec4 row2 = rows[2];
+	const glm::vec4 row3 = rows[3];
+
+	return ShadowFrustum{
+		normalizedPlane(row3 + row0), // left
+		normalizedPlane(row3 - row0), // right
+		normalizedPlane(row3 + row1), // bottom
+		normalizedPlane(row3 - row1), // top
+		normalizedPlane(row2),        // near (z >= 0)
+		normalizedPlane(row3 - row2)  // far (z <= w)
+	};
+}
+
+// Conservative AABB-vs-shadow-frustum test shared by CSM cascades and point-light cube faces.
+bool boundsIntersectFrustum(const ShadowFrustum &frustum, const glm::vec3 &localMin, const glm::vec3 &localMax, const glm::mat4 &transform)
+{
+	glm::vec3 worldMin(std::numeric_limits<float>::max());
+	glm::vec3 worldMax(std::numeric_limits<float>::lowest());
+	for (uint32_t corner = 0u; corner < 8u; ++corner)
+	{
+		const glm::vec3 localCorner{
+			(corner & 1u) ? localMax.x : localMin.x,
+			(corner & 2u) ? localMax.y : localMin.y,
+			(corner & 4u) ? localMax.z : localMin.z
+		};
+		const glm::vec3 worldCorner = glm::vec3(transform * glm::vec4(localCorner, 1.0f));
+		worldMin = glm::min(worldMin, worldCorner);
+		worldMax = glm::max(worldMax, worldCorner);
+	}
+
+	for (const glm::vec4 &plane : frustum)
+	{
+		const glm::vec3 positiveVertex{
+			plane.x >= 0.0f ? worldMax.x : worldMin.x,
+			plane.y >= 0.0f ? worldMax.y : worldMin.y,
+			plane.z >= 0.0f ? worldMax.z : worldMin.z
+		};
+		if (glm::dot(glm::vec3(plane), positiveVertex) + plane.w < 0.0f)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
 VertexInputState createGltfVertexInputState()
 {
 	using GltfVertex = vulkr::gltf::SceneAsset::Vertex;
@@ -1637,6 +1702,8 @@ void MainApp::updateShadowData()
 
 	shadowData.cascadeParams = glm::vec4(0.0015f, 0.03f, 1.0f / static_cast<float>(shadowCascadeSize), 0.02f);
 
+	// CSM frustum construction. Each cascade gets an orthographic light matrix fitted around one camera slice;
+	// the same matrix is used to render that cascade's shadow map and to cull casters for it.
 	if (directionalLight)
 	{
 		const glm::vec3 lightDirection = glm::normalize(glm::vec3(
@@ -1646,6 +1713,10 @@ void MainApp::updateShadowData()
 
 		const float nearClip = camera.getClipNear();
 		const float farClip = camera.getClipFar();
+		// Keep the depth range wide enough to include casters between the light and the camera slice, not just the
+		// slice itself. Culling uses these planes, so an off-screen occluder must remain inside the volume.
+		const float lightViewDistance = farClip * 2.0f + 100.0f;
+		const float lightDepthFar = lightViewDistance * 2.0f + 200.0f;
 		float cascadeNear = nearClip;
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
@@ -1675,7 +1746,7 @@ void MainApp::updateShadowData()
 			const glm::vec3 upVector = std::abs(glm::dot(lightDirection, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
 				? glm::vec3(1.0f, 0.0f, 0.0f)
 				: glm::vec3(0.0f, 1.0f, 0.0f);
-			const glm::mat4 lightView = glm::lookAt(center + lightDirection * 100.0f, center, upVector);
+			const glm::mat4 lightView = glm::lookAt(center + lightDirection * lightViewDistance, center, upVector);
 
 			glm::vec3 minCorner(std::numeric_limits<float>::max());
 			glm::vec3 maxCorner(std::numeric_limits<float>::lowest());
@@ -1697,14 +1768,16 @@ void MainApp::updateShadowData()
 			maxCorner.x = minCorner.x + extentX;
 			maxCorner.y = minCorner.y + extentY;
 
-			const float nearPlane = std::max(-maxCorner.z - 10.0f, 0.01f);
-			const float farPlane = -minCorner.z + 10.0f;
+			const float nearPlane = 0.1f;
+			const float farPlane = lightDepthFar;
 			const glm::mat4 lightProjection = glm::ortho(minCorner.x, maxCorner.x, minCorner.y, maxCorner.y, nearPlane, farPlane);
 			shadowData.directionalViewProj[cascade] = lightProjection * lightView;
 			cascadeNear = cascadeFar;
 		}
 	}
 
+	// Point-light cube-map frustum construction. Each point light owns six 90-degree perspective faces; the
+	// resulting face matrices are used both to render the face and to cull casters against that face's frustum.
 	for (const LightData &light : sceneLights)
 	{
 		const int shadowSlot = light.shadowInfo.x;
@@ -1826,8 +1899,11 @@ void MainApp::rasterizeObjDeferred()
 	debugUtilEndLabel(commandBuffer);
 }
 
+// glTF caster path for one shadow camera. For CSM, viewProj is a cascade's orthographic matrix; for point
+// lights it is one cube face's perspective matrix. The frustum test below is therefore per cascade/face.
 void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
 {
+	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	const VkDescriptorSet staticSets[2]{ allGltfMaterialSamplersDescriptorSet->getHandle(), gltfMaterialDescriptorSet->getHandle() };
@@ -1857,11 +1933,25 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 		{
 			if (node->mesh)
 			{
-				const VkDescriptorSet nodeSet = node->mesh->uniformBuffer.descriptorSets[currentFrame];
-				vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &nodeSet, 0u, nullptr);
-
+				const glm::mat4 nodeWorld = gltfInstances[instanceIndex].transform * node->mesh->uniformBlock.matrix;
+				bool nodeSetBound = false;
 				for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
 				{
+					// Static glTF primitive bounds are tested against this CSM cascade / point-light cube face.
+					// Skinned and morph-target geometry can move outside its rest-pose bounds; keep it conservative.
+					const bool hasDeformation = node->skin != nullptr || primitive->morphInfo.w > 0u;
+					if (!hasDeformation && primitive->bb.valid && !boundsIntersectFrustum(shadowFrustum, primitive->bb.min, primitive->bb.max, nodeWorld))
+					{
+						continue;
+					}
+
+					if (!nodeSetBound)
+					{
+						const VkDescriptorSet nodeSet = node->mesh->uniformBuffer.descriptorSets[currentFrame];
+						vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &nodeSet, 0u, nullptr);
+						nodeSetBound = true;
+					}
+
 					pushConstants.materialIndex = static_cast<int>(modelData.materialBufferOffset + primitive->material.index);
 					pushConstants.morphInfo = primitive->morphInfo;
 					vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
@@ -1890,8 +1980,11 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 	}
 }
 
+// OBJ caster path for one shadow camera. The same per-cascade/per-cube-face frustum is used to reject whole
+// transformed OBJ instances before their vertex/index buffers are bound.
 void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
 {
+	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 
@@ -1900,9 +1993,19 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 	pushConstants.materialIndex = -1;
 
 	uint64_t lastObjIndex{ std::numeric_limits<uint64_t>::max() };
+	const uint32_t particleBegin = static_cast<uint32_t>(computeParticlesPushConstants.startingIndex);
+	const uint32_t particleEnd = particleBegin + static_cast<uint32_t>(computeParticlesPushConstants.particleCount);
 	for (uint32_t instanceIndex = 0u; instanceIndex < objInstances.size(); ++instanceIndex)
 	{
 		const ObjModelRenderingData &modelData = objModelRenderingDataList[objInstances[instanceIndex].objIndex];
+		// Instance bounds are tested against this CSM cascade / point-light cube face.
+		// Particle transforms are written by the GPU into the per-frame instance buffer, so the CPU-side transform is stale.
+		const bool isParticle = instanceIndex >= particleBegin && instanceIndex < particleEnd;
+		if (!isParticle && modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
+		{
+			continue;
+		}
+
 		if (instanceIndex == 0u || objInstances[instanceIndex].objIndex != lastObjIndex)
 		{
 			const VkBuffer vertexBuffer = modelData.vertexBuffer->getHandle();
@@ -1948,6 +2051,8 @@ void MainApp::renderShadowMaps()
 		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*shadowRenderPass.renderPass, framebuffer, extent, clearValues, VK_SUBPASS_CONTENTS_INLINE);
 	};
 
+	// CSM: one pass per cascade. drawGltfShadowCasters/drawObjShadowCasters derive that cascade's orthographic
+	// culling frustum from directionalViewProj[cascade] and reject casters outside that cascade's box.
 	if (hasDirectionalLight)
 	{
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
@@ -1967,6 +2072,8 @@ void MainApp::renderShadowMaps()
 			continue;
 		}
 
+		// Point-light cube map: one pass per face. Each pass culls against that face's 90-degree perspective
+		// frustum derived from pointViewProj[shadowIndex].
 		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
 		{
 			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
@@ -3993,6 +4100,18 @@ void MainApp::loadObjModel(const std::string &objFilePath)
 
 	objModelRenderingData.verticesCount = to_u32(objLoader.vertices.size());
 	objModelRenderingData.indicesCount = to_u32(objLoader.indices.size());
+
+	if (!objLoader.vertices.empty())
+	{
+		objModelRenderingData.boundsMin = objLoader.vertices.front().position;
+		objModelRenderingData.boundsMax = objLoader.vertices.front().position;
+		for (const VertexObj &vertex : objLoader.vertices)
+		{
+			objModelRenderingData.boundsMin = glm::min(objModelRenderingData.boundsMin, vertex.position);
+			objModelRenderingData.boundsMax = glm::max(objModelRenderingData.boundsMax, vertex.position);
+		}
+		objModelRenderingData.boundsValid = true;
+	}
 
 	createVertexBuffer(objModelRenderingData, objLoader);
 	createIndexBuffer(objModelRenderingData, objLoader);

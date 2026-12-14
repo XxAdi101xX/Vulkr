@@ -356,6 +356,10 @@ struct ObjModelRenderingData
 	uint32_t materialBufferOffset{ 0 };
 	// OBJ diffuse texture index per material (-1 when untextured); resolved against txtOffset in the bindless set
 	std::vector<int32_t> materialTextureIDs;
+	// Local-space bounds used to cull shadow casters; invalid models are always submitted.
+	glm::vec3 boundsMin{ 0.0f };
+	glm::vec3 boundsMax{ 0.0f };
+	bool boundsValid{ false };
 };
 
 // PBR_WORKFLOW_METALLIC_ROUGHNESS_SRGB_TEXTURES reuses the metallic-roughness lighting path for converted OBJ
