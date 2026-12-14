@@ -465,6 +465,7 @@ MainApp::~MainApp()
 	}
 	objModelRenderingDataList.clear();
 	objInstances.clear();
+	objInstanceDynamicShadow.clear();
 	gltfInstances.clear();
 
 	for (auto &it : gltfModelRenderingDataList)
@@ -546,6 +547,10 @@ void MainApp::cleanupSwapchain()
 			pointShadowFramebuffers[i][face].reset();
 		}
 	}
+	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	{
+		staticPointShadowFramebuffers[face].reset();
+	}
 
 	// Depth images, after the framebuffers that reference their views
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
@@ -559,6 +564,10 @@ void MainApp::cleanupSwapchain()
 		{
 			pointShadowViews[frame][face].reset();
 		}
+	}
+	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	{
+		staticPointShadowViews[face].reset();
 	}
 
 	// Pipelines
@@ -817,6 +826,10 @@ void MainApp::update()
 	if (rasterizedRenderingTechnique)
 	{
 		updateShadowData();
+		if (!shadowMapsDisabled)
+		{
+			renderStaticPointShadowMaps();
+		}
 	}
 
 	if (activeRenderingTechnique == RenderingTechnique::RAY_TRACING)
@@ -1648,6 +1661,8 @@ void MainApp::dataUpdatePerFrame()
 		// Update the light buffer
 		lightBuffers[currentFrame]->update(sceneLights.data(), sizeof(LightData) * sceneLights.size());
 
+		// Point-light shadow maps depend on light position/type/slot, so rebuild the cached static layer.
+		staticPointShadowDirty = true;
 		haveLightsUpdated = false;
 	}
 
@@ -1901,7 +1916,7 @@ void MainApp::rasterizeObjDeferred()
 
 // glTF caster path for one shadow camera. For CSM, viewProj is a cascade's orthographic matrix; for point
 // lights it is one cube face's perspective matrix. The frustum test below is therefore per cascade/face.
-void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
+void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter)
 {
 	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
@@ -1934,9 +1949,17 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 			if (node->mesh)
 			{
 				const glm::mat4 nodeWorld = gltfInstances[instanceIndex].transform * node->mesh->uniformBlock.matrix;
+				const bool nodeIsAnimated = node->index < modelData.animatedNodeFlags.size() && modelData.animatedNodeFlags[node->index];
 				bool nodeSetBound = false;
 				for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
 				{
+					const bool isDynamicCaster = node->skin != nullptr || primitive->morphInfo.w > 0u || nodeIsAnimated;
+					if ((filter == ShadowCasterFilter::STATIC && isDynamicCaster) ||
+						(filter == ShadowCasterFilter::DYNAMIC && !isDynamicCaster))
+					{
+						continue;
+					}
+
 					// Static glTF primitive bounds are tested against this CSM cascade / point-light cube face.
 					// Skinned and morph-target geometry can move outside its rest-pose bounds; keep it conservative.
 					const bool hasDeformation = node->skin != nullptr || primitive->morphInfo.w > 0u;
@@ -1982,7 +2005,7 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 
 // OBJ caster path for one shadow camera. The same per-cascade/per-cube-face frustum is used to reject whole
 // transformed OBJ instances before their vertex/index buffers are bound.
-void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
+void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter)
 {
 	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
@@ -1998,6 +2021,13 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 	for (uint32_t instanceIndex = 0u; instanceIndex < objInstances.size(); ++instanceIndex)
 	{
 		const ObjModelRenderingData &modelData = objModelRenderingDataList[objInstances[instanceIndex].objIndex];
+		const bool isDynamicCaster = instanceIndex < objInstanceDynamicShadow.size() && objInstanceDynamicShadow[instanceIndex];
+		if ((filter == ShadowCasterFilter::STATIC && isDynamicCaster) ||
+			(filter == ShadowCasterFilter::DYNAMIC && !isDynamicCaster))
+		{
+			continue;
+		}
+
 		// Instance bounds are tested against this CSM cascade / point-light cube face.
 		// Particle transforms are written by the GPU into the per-frame instance buffer, so the CPU-side transform is stale.
 		const bool isParticle = instanceIndex >= particleBegin && instanceIndex < particleEnd;
@@ -2058,8 +2088,8 @@ void MainApp::renderShadowMaps()
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
 			beginShadowPass(*csmShadowFramebuffers[currentFrame][cascade], csmExtent);
-			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltf, shadowData.directionalViewProj[cascade]);
-			drawObjShadowCasters(commandBuffer, pipelines.shadowObj, shadowData.directionalViewProj[cascade]);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltf, shadowData.directionalViewProj[cascade], ShadowCasterFilter::ALL);
+			drawObjShadowCasters(commandBuffer, pipelines.shadowObj, shadowData.directionalViewProj[cascade], ShadowCasterFilter::ALL);
 			frameData.commandBuffers[currentFrame][0]->endRenderPass();
 		}
 	}
@@ -2072,14 +2102,15 @@ void MainApp::renderShadowMaps()
 			continue;
 		}
 
-		// Point-light cube map: one pass per face. Each pass culls against that face's 90-degree perspective
-		// frustum derived from pointViewProj[shadowIndex].
+		// Point-light cube map: one pass per face. Only the dynamic caster layer is refreshed here; the static
+		// layer is cached by renderStaticPointShadowMaps and sampled as a second depth map.
+		// Each pass culls against that face's 90-degree perspective frustum derived from pointViewProj[shadowIndex].
 		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
 		{
 			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
 			beginShadowPass(*pointShadowFramebuffers[currentFrame][shadowIndex], pointExtent);
-			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex]);
-			drawObjShadowCasters(commandBuffer, pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex]);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::DYNAMIC);
+			drawObjShadowCasters(commandBuffer, pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::DYNAMIC);
 			frameData.commandBuffers[currentFrame][0]->endRenderPass();
 		}
 	}
@@ -2091,6 +2122,80 @@ void MainApp::renderShadowMaps()
 		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_SHADER_READ_BIT);
 	debugUtilEndLabel(commandBuffer);
+}
+
+void MainApp::renderStaticPointShadowMaps()
+{
+	if (!staticPointShadowDirty)
+	{
+		return;
+	}
+
+	bool hasShadowedPointLight = false;
+	for (const LightData &light : sceneLights)
+	{
+		if (light.type == 0 && light.shadowInfo.x >= 0 && light.shadowInfo.x < static_cast<int>(maxPointShadowLights))
+		{
+			hasShadowedPointLight = true;
+			break;
+		}
+	}
+
+	if (!hasShadowedPointLight)
+	{
+		staticPointShadowDirty = false;
+		return;
+	}
+
+	// The static maps are shared by both frames in flight. Invalidate them only after all earlier submissions
+	// have finished reading, then publish the new depth maps before the main pass starts.
+	device->waitIdle();
+
+	CommandBuffer &commandBuffer = *frameData.commandBuffers[currentFrame][0];
+	commandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
+	debugUtilBeginLabel(commandBuffer.getHandle(), "Static point-light shadow maps");
+
+	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
+	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
+	const auto beginShadowPass = [&](Framebuffer &framebuffer)
+	{
+		commandBuffer.memoryBarrier(
+			VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+		commandBuffer.beginRenderPass(*shadowRenderPass.renderPass, framebuffer, pointExtent, clearValues, VK_SUBPASS_CONTENTS_INLINE);
+	};
+
+	for (const LightData &light : sceneLights)
+	{
+		const int shadowSlot = light.shadowInfo.x;
+		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		{
+			continue;
+		}
+
+		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
+		{
+			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
+			beginShadowPass(*staticPointShadowFramebuffers[shadowIndex]);
+			drawGltfShadowCasters(commandBuffer.getHandle(), pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::STATIC);
+			drawObjShadowCasters(commandBuffer.getHandle(), pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::STATIC);
+			commandBuffer.endRenderPass();
+		}
+	}
+
+	commandBuffer.memoryBarrier(
+		VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_2_SHADER_READ_BIT);
+	debugUtilEndLabel(commandBuffer.getHandle());
+	commandBuffer.end();
+	commandBuffer.submitAndWait(*m_graphicsQueue);
+	commandBuffer.reset();
+
+	staticPointShadowDirty = false;
 }
 
 void MainApp::postProcess()
@@ -2426,10 +2531,19 @@ void MainApp::createShadowResources()
 		}
 	}
 
+	// One shared cached static layer per point-light cube face. It is sampled by every frame and rewritten only
+	// when a light or static caster changes.
+	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	{
+		auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
+		staticPointShadowViews[face] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+		setDebugUtilsObjectName(device->getHandle(), staticPointShadowViews[face]->getHandle(), "staticPointShadowView #" + std::to_string(face));
+	}
+
 	// Every shadow view is referenced by a descriptor whether or not the corresponding light slot is active.
 	// Put all of them in the sampled layout once so an unused point-light face is never sampled from UNDEFINED.
 	std::vector<VkImageMemoryBarrier2> barriers;
-	barriers.reserve(maxFramesInFlight * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount));
+	barriers.reserve((maxFramesInFlight + 1u) * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount));
 	const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u };
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
@@ -2441,6 +2555,10 @@ void MainApp::createShadowResources()
 		{
 			barriers.push_back(imageMemoryBarrier(pointShadowViews[frame][face]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
 		}
+	}
+	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	{
+		barriers.push_back(imageMemoryBarrier(staticPointShadowViews[face]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
 	}
 
 	auto &setupCommandBuffer = *frameData.commandBuffers[0][3];
@@ -2467,6 +2585,13 @@ void MainApp::createShadowFramebuffers()
 			pointShadowFramebuffers[frame][face] = std::make_unique<Framebuffer>(*device, VkExtent2D{ pointShadowMapSize, pointShadowMapSize }, *shadowRenderPass.renderPass, std::move(attachments));
 			setDebugUtilsObjectName(device->getHandle(), pointShadowFramebuffers[frame][face]->getHandle(), "pointShadowFramebuffer #" + std::to_string(frame) + "-" + std::to_string(face));
 		}
+	}
+
+	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	{
+		std::vector<VkImageView> attachments{ staticPointShadowViews[face]->getHandle() };
+		staticPointShadowFramebuffers[face] = std::make_unique<Framebuffer>(*device, VkExtent2D{ pointShadowMapSize, pointShadowMapSize }, *shadowRenderPass.renderPass, std::move(attachments));
+		setDebugUtilsObjectName(device->getHandle(), staticPointShadowFramebuffers[face]->getHandle(), "staticPointShadowFramebuffer #" + std::to_string(face));
 	}
 }
 
@@ -2507,7 +2632,14 @@ void MainApp::createDescriptorSetLayouts()
 	pointShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	pointShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
 
-	std::vector<VkDescriptorSetLayoutBinding> globalDescriptorSetLayoutBindings{ cameraBufferLayoutBinding, lightBufferLayoutBinding, shadowDataLayoutBinding, csmShadowMapsLayoutBinding, pointShadowMapsLayoutBinding };
+	VkDescriptorSetLayoutBinding staticPointShadowMapsLayoutBinding{};
+	staticPointShadowMapsLayoutBinding.binding = 5u;
+	staticPointShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	staticPointShadowMapsLayoutBinding.descriptorCount = maxPointShadowLights * pointShadowFaceCount;
+	staticPointShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	staticPointShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
+
+	std::vector<VkDescriptorSetLayoutBinding> globalDescriptorSetLayoutBindings{ cameraBufferLayoutBinding, lightBufferLayoutBinding, shadowDataLayoutBinding, csmShadowMapsLayoutBinding, pointShadowMapsLayoutBinding, staticPointShadowMapsLayoutBinding };
 	globalDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, globalDescriptorSetLayoutBindings);
 
 	// Object descriptor set layout
@@ -3566,7 +3698,7 @@ void MainApp::createDescriptorPool()
 	const uint32_t setCount{ 4u * maxFramesInFlight + postProcessSetCount + taaFrameCount + 3u + modelCount + gltfMaterialCount + maxFramesInFlight * gltfMeshNodeCount };
 	const uint32_t uniformBufferCount{ 3u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
 	const uint32_t storageBufferCount{ 4u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
-	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount + maxFramesInFlight * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) };
+	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount + maxFramesInFlight * (shadowCascadeCount + 2u * maxPointShadowLights * pointShadowFaceCount) };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformBufferCount },
@@ -3611,9 +3743,11 @@ void MainApp::createDescriptorSets()
 			csmShadowImageInfos[cascade] = { shadowSampler->getHandle(), csmShadowViews[frame][cascade]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		}
 		std::array<VkDescriptorImageInfo, maxPointShadowLights * pointShadowFaceCount> pointShadowImageInfos;
+		std::array<VkDescriptorImageInfo, maxPointShadowLights * pointShadowFaceCount> staticPointShadowImageInfos;
 		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
 		{
 			pointShadowImageInfos[face] = { shadowSampler->getHandle(), pointShadowViews[frame][face]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			staticPointShadowImageInfos[face] = { shadowSampler->getHandle(), staticPointShadowViews[face]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		}
 
 		globalDescriptorSets[frame]->update(
@@ -3622,7 +3756,8 @@ void MainApp::createDescriptorSets()
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightBufferInfo),
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, shadowDataBufferInfo),
 			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, csmShadowImageInfos[0], 0u, shadowCascadeCount),
-			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount)
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount),
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, staticPointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount)
 		});
 
 		// Object Instance Descriptor Set
@@ -4138,6 +4273,40 @@ void MainApp::loadGltfModel(const std::string &gltfFilePath)
 	gltfModelRenderingData.filePath = gltfFilePath;
 	auto tStart = std::chrono::high_resolution_clock::now();
 	gltfModelRenderingData.gltfModel.loadFromFile(gltfFilePath, device.get(), frameData.commandPools[0].get(), m_transferQueue->getHandle(), 1.0f, maxFramesInFlight);
+
+	// Record which nodes are driven by animation channels. Point-light shadows split static and animated casters:
+	// a transform-animated node must go into the dynamic layer even if it is not skinned or morph-targeted.
+	gltfModelRenderingData.animatedNodeFlags.assign(gltfModelRenderingData.gltfModel.linearNodes.size(), false);
+	for (const gltf::Animation &animation : gltfModelRenderingData.gltfModel.animations)
+	{
+		for (const gltf::AnimationChannel &channel : animation.channels)
+		{
+			if (channel.node != nullptr && channel.node->index < gltfModelRenderingData.animatedNodeFlags.size())
+			{
+				gltfModelRenderingData.animatedNodeFlags[channel.node->index] = true;
+			}
+		}
+	}
+
+	// A static child of an animated parent still moves in world space, so propagate the flag down the hierarchy.
+	const auto propagateAnimatedFlags = [&](const auto &self, gltf::Node *node, bool inherited) -> void
+	{
+		const bool nodeAnimated = node->index < gltfModelRenderingData.animatedNodeFlags.size() && gltfModelRenderingData.animatedNodeFlags[node->index];
+		const bool animated = inherited || nodeAnimated;
+		if (node->index < gltfModelRenderingData.animatedNodeFlags.size())
+		{
+			gltfModelRenderingData.animatedNodeFlags[node->index] = animated;
+		}
+		for (gltf::Node *child : node->children)
+		{
+			self(self, child, animated);
+		}
+	};
+	for (gltf::Node *root : gltfModelRenderingData.gltfModel.nodes)
+	{
+		propagateAnimatedFlags(propagateAnimatedFlags, root, false);
+	}
+
 	createMaterialBuffer(gltfModelRenderingData);
 	auto tFileLoad = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tStart).count();
 	LOGD("Finished loading scene from {}; took {} ms", gltfFilePath, tFileLoad);
@@ -4171,6 +4340,10 @@ void MainApp::createObjInstance(const std::string &objFileName, glm::mat4 transf
 	bufferDeviceAddressInfo.buffer = objModelRenderingData.materialsIndexBuffer->getHandle();
 	instance.materialIndices = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
 
+	// Wuson instances are transform-animated and the cube model is used by the GPU particle system. Everything
+	// else drawn from OBJ files is static and belongs in the cached point-light shadow layer.
+	const bool dynamicShadowCaster = objFilePath.find("wuson.obj") != std::string::npos || objFilePath.find("cube.obj") != std::string::npos;
+	objInstanceDynamicShadow.push_back(dynamicShadowCaster);
 	objInstances.push_back(std::move(instance));
 }
 

@@ -376,6 +376,9 @@ struct GltfModelRenderingData
 	uint32_t materialBufferOffset;
 	float animationTime{ 0.0f };
 	uint32_t activeAnimationIndex{ 0 };
+	// Node indices targeted by at least one animation channel. These nodes must update the dynamic point-light
+	// shadow layer even when they are not skinned or morph-targeted.
+	std::vector<bool> animatedNodeFlags;
 };
 
 struct PipelineData
@@ -594,6 +597,11 @@ private:
 	std::array<std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowViews;
 	std::array<std::array<std::unique_ptr<Framebuffer>, shadowCascadeCount>, maxFramesInFlight> csmShadowFramebuffers;
 	std::array<std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowFramebuffers;
+	// Cached point-light shadow layer. Unlike the per-frame dynamic maps above, this set is rendered only when
+	// a point light or a static caster changes.
+	std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowViews;
+	std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowFramebuffers;
+	bool staticPointShadowDirty{ true };
 	ShadowData shadowData{};
 
 	// Per-frame descriptor sets; post-processing and TAA sets use their own rings
@@ -663,6 +671,8 @@ private:
 	std::vector<ObjModelRenderingData> objModelRenderingDataList;
 	std::vector<std::unique_ptr<ImageView>> textureImageViews;
 	std::vector<ObjInstance> objInstances;
+	// Parallel to objInstances: true when that instance is animated and must update the dynamic shadow layer.
+	std::vector<bool> objInstanceDynamicShadow;
 	std::vector<GltfInstance> gltfInstances;
 	std::vector<LightData> sceneLights;
 
@@ -677,6 +687,13 @@ private:
 		ALL,
 		OPAQUE_ONLY,
 		MASKED_ONLY
+	};
+
+	enum class ShadowCasterFilter
+	{
+		ALL,
+		STATIC,
+		DYNAMIC
 	};
 
 	void drawImGuiInterface();
@@ -731,8 +748,9 @@ private:
 	void createShadowPipelines();
 	void updateShadowData();
 	void renderShadowMaps();
-	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
-	void drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
+	void renderStaticPointShadowMaps();
+	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter);
+	void drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter);
 	void prepareParticleData();
 	void createDescriptorPool();
 	void createDescriptorSets();

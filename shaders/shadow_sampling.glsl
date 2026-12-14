@@ -48,7 +48,8 @@ layout(std140, set = 0, binding = 2) uniform ShadowBuffer
 };
 
 layout(set = 0, binding = 3) uniform sampler2DShadow csmShadowMaps[SHADOW_CASCADE_COUNT];
-layout(set = 0, binding = 4) uniform sampler2DShadow pointShadowMaps[MAX_POINT_SHADOW_LIGHTS * POINT_SHADOW_FACE_COUNT];
+layout(set = 0, binding = 4) uniform sampler2DShadow pointShadowMaps[MAX_POINT_SHADOW_LIGHTS * POINT_SHADOW_FACE_COUNT]; // per-frame dynamic layer
+layout(set = 0, binding = 5) uniform sampler2DShadow staticPointShadowMaps[MAX_POINT_SHADOW_LIGHTS * POINT_SHADOW_FACE_COUNT]; // cached static layer
 
 // Returns 1 for fully lit and 0 for fully occluded. Direct light is attenuated to 0.3 when blocked so the
 // forward/deferred paths match the ray-traced path's ambient term until IBL exists.
@@ -139,10 +140,16 @@ float samplePointShadow(vec3 worldPos, vec3 normal, int shadowSlot)
 	{
 		for (int x = -SHADOW_PCF_RADIUS; x <= SHADOW_PCF_RADIUS; ++x)
 		{
-			visibility += texture(pointShadowMaps[nonuniformEXT(faceIndex)], vec3(uv + vec2(x, y) * texelSize, depth));
+			const vec3 coord3 = vec3(uv + vec2(x, y) * texelSize, depth);
+			const float dynamicSample = texture(pointShadowMaps[nonuniformEXT(faceIndex)], coord3);
+			const float staticSample = texture(staticPointShadowMaps[nonuniformEXT(faceIndex)], coord3);
+			visibility += min(dynamicSample, staticSample);
 		}
 	}
 
+	// The dynamic layer contains moving casters and the static layer contains cached casters. A fragment is
+	// lit only when neither layer occludes it.
+	//
 	// PCSS: the per-light light size lives in pointLightPosition[shadowSlot].w and the per-face parameters
 	// in pointLightParams[shadowSlot]. The blocker search will run in this face's UV space.
 	return visibility / 9.0;
