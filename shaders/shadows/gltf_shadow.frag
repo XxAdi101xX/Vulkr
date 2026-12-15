@@ -31,6 +31,7 @@ layout(constant_id = 0) const uint totalMaterialCount = 1;
 
 layout (location = 0) in vec2 inUV0;
 layout (location = 1) in vec2 inUV1;
+layout (location = 2) flat in int inMaterialIndex;
 
 layout(set = 2, binding = 0) uniform sampler2D colorMap[totalMaterialCount];
 
@@ -39,24 +40,16 @@ layout(std430, set = 3, binding = 0) buffer MaterialBuffer
 	GltfMaterial materials[];
 };
 
-layout(push_constant) uniform ShadowPushConstants
-{
-	mat4 viewProj;
-	uvec4 morphInfo;
-	int materialIndex;
-	int padding[3];
-} pushConstants;
-
 void main()
 {
-	const GltfMaterial material = materials[pushConstants.materialIndex];
+	const GltfMaterial material = materials[inMaterialIndex];
 	if (material.alphaMask == 1.0)
 	{
 		float alpha = material.baseColorFactor.a;
 		if (material.baseColorTextureSet > -1)
 		{
 			const vec2 uv = material.baseColorTextureSet == 0 ? inUV0 : inUV1;
-			alpha *= texture(colorMap[nonuniformEXT(pushConstants.materialIndex)], uv).a;
+			alpha *= texture(colorMap[nonuniformEXT(inMaterialIndex)], uv).a;
 		}
 		if (alpha < material.alphaMaskCutoff)
 		{

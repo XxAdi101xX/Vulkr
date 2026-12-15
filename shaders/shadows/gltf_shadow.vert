@@ -73,6 +73,7 @@ layout(push_constant) uniform ShadowPushConstants
 
 layout (location = 0) out vec2 outUV0;
 layout (location = 1) out vec2 outUV1;
+layout (location = 2) flat out int outMaterialIndex;
 
 void main()
 {
@@ -103,5 +104,6 @@ void main()
 
 	outUV0 = inUV0;
 	outUV1 = inUV1;
+	outMaterialIndex = pushConstants.materialIndex;
 	gl_Position = pushConstants.viewProj * worldPosition;
 }

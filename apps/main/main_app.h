@@ -180,6 +180,14 @@ struct ShadowPushConstants
 static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) * sizeof(glm::mat4) + (3u + 2u * maxPointShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
 static_assert(sizeof(ShadowPushConstants) == 96u, "ShadowPushConstants must match the shadow shaders");
 
+// Matches ShadowDrawData in shaders/shadows/gltf_shadow_static.vert (std430).
+struct ShadowDrawData
+{
+	alignas(16) glm::mat4 worldMatrix;
+	alignas(16) glm::uvec4 materialInfo; // x = material index
+};
+static_assert(sizeof(ShadowDrawData) == 80u, "ShadowDrawData must match shaders/shadows/gltf_shadow_static.vert");
+
 struct ObjInstance
 {
 	alignas(16) glm::mat4 transform;
@@ -570,6 +578,14 @@ private:
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> lightBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> cameraBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> shadowDataBuffers;
+	// Per-frame host-visible buffers for batched shadow casters: per-draw glTF transforms/materials and
+	// indirect draw commands for glTF and OBJ shadow passes.
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> shadowDrawDataBuffers;
+	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> shadowIndirectBuffers;
+	uint32_t shadowDrawDataCapacity{ 0u };
+	uint32_t shadowIndirectCommandCapacity{ 0u };
+	uint32_t shadowDrawDataCursor{ 0u };
+	uint32_t shadowIndirectCursor{ 0u };
 	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameCameraBuffers;
 	std::array<std::unique_ptr<Buffer>, maxFramesInFlight> objInstanceBuffers;
 	std::array<std::unique_ptr<Buffer>, taaFrameCount> previousFrameObjInstanceBuffers;
@@ -667,7 +683,9 @@ private:
 		PipelineData mrtGeometryBufferAlphaTestDoubleSided;
 		PipelineData deferredShading;
 		PipelineData shadowGltf;
+		PipelineData shadowGltfStatic;
 		PipelineData shadowGltfPoint;
+		PipelineData shadowGltfStaticPoint;
 		PipelineData shadowObj;
 		PipelineData shadowObjPoint;
 	} pipelines;
@@ -751,10 +769,12 @@ private:
 	void createShadowResources();
 	void createShadowFramebuffers();
 	void createShadowPipelines();
+	void createShadowBatchBuffers();
 	void updateShadowData();
 	void renderShadowMaps();
 	void renderStaticPointShadowMaps();
-	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter);
+	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
+	void drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
 	void drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter);
 	void prepareParticleData();
 	void createDescriptorPool();

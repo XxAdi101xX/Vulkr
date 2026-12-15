@@ -13,6 +13,7 @@
 
 if not exist spv\shadows mkdir spv\shadows
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/gltf_shadow.vert -o spv/shadows/gltf_shadow.vert.spv -g
+%VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/gltf_shadow_static.vert -o spv/shadows/gltf_shadow_static.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/gltf_shadow.frag -o spv/shadows/gltf_shadow.frag.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/obj_shadow.vert -o spv/shadows/obj_shadow.vert.spv -g
 %VULKAN_SDK%/Bin/glslc.exe --target-env=vulkan1.4 shadows/obj_shadow.frag -o spv/shadows/obj_shadow.frag.spv -g

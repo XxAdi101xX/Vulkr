@@ -603,8 +603,12 @@ void MainApp::cleanupSwapchain()
 	pipelines.deferredShading.pipelineState.reset();
 	pipelines.shadowGltf.pipeline.reset();
 	pipelines.shadowGltf.pipelineState.reset();
+	pipelines.shadowGltfStatic.pipeline.reset();
+	pipelines.shadowGltfStatic.pipelineState.reset();
 	pipelines.shadowGltfPoint.pipeline.reset();
 	pipelines.shadowGltfPoint.pipelineState.reset();
+	pipelines.shadowGltfStaticPoint.pipeline.reset();
+	pipelines.shadowGltfStaticPoint.pipelineState.reset();
 	pipelines.shadowObj.pipeline.reset();
 	pipelines.shadowObj.pipelineState.reset();
 	pipelines.shadowObjPoint.pipeline.reset();
@@ -627,6 +631,8 @@ void MainApp::cleanupSwapchain()
 		lightBuffers[frame].reset();
 		cameraBuffers[frame].reset();
 		shadowDataBuffers[frame].reset();
+		shadowDrawDataBuffers[frame].reset();
+		shadowIndirectBuffers[frame].reset();
 		objInstanceBuffers[frame].reset();
 		particleBuffers[frame].reset();
 	}
@@ -752,13 +758,14 @@ void MainApp::prepare()
 	createUniformBuffers();
 	createSSBOs();
 	prepareParticleData();
+	createSceneInstances();
+	createSceneLights();
+	createShadowBatchBuffers();
 	createParticleCalculateComputePipeline();
 	createParticleIntegrateComputePipeline();
 	createDescriptorPool();
 	createDescriptorSets();
 	setupCamera();
-	createSceneInstances();
-	createSceneLights();
 
 	buildBlas();
 	buildTlas();
@@ -1918,9 +1925,9 @@ void MainApp::rasterizeObjDeferred()
 	debugUtilEndLabel(commandBuffer);
 }
 
-// glTF caster path for one shadow camera. For CSM, viewProj is a cascade's orthographic matrix; for point
-// lights it is one cube face's perspective matrix. The frustum test below is therefore per cascade/face.
-void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter)
+// Dynamic glTF caster path for one shadow camera (skinned, morph-targeted, or transform-animated nodes).
+// Static glTF casters are submitted through drawGltfStaticShadowCasters using indirect draws.
+void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
 {
 	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
@@ -1958,13 +1965,11 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 				for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
 				{
 					const bool isDynamicCaster = node->skin != nullptr || primitive->morphInfo.w > 0u || nodeIsAnimated;
-					if ((filter == ShadowCasterFilter::STATIC && isDynamicCaster) ||
-						(filter == ShadowCasterFilter::DYNAMIC && !isDynamicCaster))
+					if (!isDynamicCaster)
 					{
 						continue;
 					}
 
-					// Static glTF primitive bounds are tested against this CSM cascade / point-light cube face.
 					// Skinned and morph-target geometry can move outside its rest-pose bounds; keep it conservative.
 					const bool hasDeformation = node->skin != nullptr || primitive->morphInfo.w > 0u;
 					if (!hasDeformation && primitive->bb.valid && !boundsIntersectFrustum(shadowFrustum, primitive->bb.min, primitive->bb.max, nodeWorld))
@@ -2007,8 +2012,122 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 	}
 }
 
+void MainApp::drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
+{
+	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
+	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
+	const VkDescriptorSet staticSets[2]{ allGltfMaterialSamplersDescriptorSet->getHandle(), gltfMaterialDescriptorSet->getHandle() };
+	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 2u, 2u, staticSets, 0u, nullptr);
+
+	ShadowPushConstants pushConstants{};
+	pushConstants.viewProj = viewProj;
+	pushConstants.materialIndex = -1;
+	vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
+
+	ShadowDrawData *drawData = static_cast<ShadowDrawData *>(shadowDrawDataBuffers[currentFrame]->map());
+	VkDrawIndexedIndirectCommand *indirectCommands = static_cast<VkDrawIndexedIndirectCommand *>(shadowIndirectBuffers[currentFrame]->map());
+
+	for (uint32_t modelIndex = 0u; modelIndex < gltfModelRenderingDataList.size(); ++modelIndex)
+	{
+		const GltfModelRenderingData &modelData = gltfModelRenderingDataList[modelIndex];
+		const uint32_t indirectBatchStart = shadowIndirectCursor;
+		uint32_t indexedDrawCount{ 0u };
+		std::vector<VkDrawIndirectCommand> nonIndexedCommands;
+
+		for (uint32_t instanceIndex = 0u; instanceIndex < gltfInstances.size(); ++instanceIndex)
+		{
+			if (gltfInstances[instanceIndex].modelIndex != modelIndex)
+			{
+				continue;
+			}
+
+			const auto drawNode = [&](const auto &self, vulkr::gltf::Node *node) -> void
+			{
+				if (node->mesh)
+				{
+					const glm::mat4 nodeWorld = gltfInstances[instanceIndex].transform * node->mesh->uniformBlock.matrix;
+					const bool nodeIsAnimated = node->index < modelData.animatedNodeFlags.size() && modelData.animatedNodeFlags[node->index];
+					for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+					{
+						const bool isDynamicCaster = node->skin != nullptr || primitive->morphInfo.w > 0u || nodeIsAnimated;
+						if (isDynamicCaster)
+						{
+							continue;
+						}
+
+						if (primitive->bb.valid && !boundsIntersectFrustum(shadowFrustum, primitive->bb.min, primitive->bb.max, nodeWorld))
+						{
+							continue;
+						}
+
+						if (shadowDrawDataCursor >= shadowDrawDataCapacity)
+						{
+							LOGEANDABORT("Shadow draw data capacity exceeded");
+						}
+						const uint32_t drawIndex = shadowDrawDataCursor++;
+						drawData[drawIndex].worldMatrix = nodeWorld;
+						drawData[drawIndex].materialInfo = glm::uvec4(modelData.materialBufferOffset + primitive->material.index, 0u, 0u, 0u);
+
+						if (primitive->hasIndices)
+						{
+							if (shadowIndirectCursor >= shadowIndirectCommandCapacity)
+							{
+								LOGEANDABORT("Shadow indirect command capacity exceeded");
+							}
+							VkDrawIndexedIndirectCommand &command = indirectCommands[shadowIndirectCursor++];
+							command.indexCount = primitive->indexCount;
+							command.instanceCount = 1u;
+							command.firstIndex = primitive->firstIndex;
+							command.vertexOffset = 0;
+							command.firstInstance = drawIndex;
+							++indexedDrawCount;
+						}
+						else
+						{
+							nonIndexedCommands.push_back(VkDrawIndirectCommand{ primitive->vertexCount, 1u, primitive->firstVertex, drawIndex });
+						}
+					}
+				}
+				for (vulkr::gltf::Node *child : node->children)
+				{
+					self(self, child);
+				}
+			};
+
+			for (vulkr::gltf::Node *node : modelData.gltfModel.nodes)
+			{
+				drawNode(drawNode, node);
+			}
+		}
+
+		if (indexedDrawCount == 0u && nonIndexedCommands.empty())
+		{
+			continue;
+		}
+
+		const VkBuffer vertexBuffer = modelData.gltfModel.vertexBuffer->getHandle();
+		const VkDeviceSize offset = 0ull;
+		vkCmdBindVertexBuffers(commandBuffer, 0u, 1u, &vertexBuffer, &offset);
+		if (modelData.gltfModel.indexBuffer->getHandle() != VK_NULL_HANDLE)
+		{
+			vkCmdBindIndexBuffer(commandBuffer, modelData.gltfModel.indexBuffer->getHandle(), 0ull, VK_INDEX_TYPE_UINT32);
+		}
+
+		if (indexedDrawCount > 0u)
+		{
+			const VkDeviceSize indirectOffset = static_cast<VkDeviceSize>(indirectBatchStart) * sizeof(VkDrawIndexedIndirectCommand);
+			vkCmdDrawIndexedIndirect(commandBuffer, shadowIndirectBuffers[currentFrame]->getHandle(), indirectOffset, indexedDrawCount, sizeof(VkDrawIndexedIndirectCommand));
+		}
+		for (const VkDrawIndirectCommand &command : nonIndexedCommands)
+		{
+			vkCmdDraw(commandBuffer, command.vertexCount, command.instanceCount, command.firstVertex, command.firstInstance);
+		}
+	}
+}
+
 // OBJ caster path for one shadow camera. The same per-cascade/per-cube-face frustum is used to reject whole
-// transformed OBJ instances before their vertex/index buffers are bound.
+// transformed OBJ instances, and visible instances of each model are submitted as one indirect draw.
 void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter)
 {
 	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
@@ -2018,39 +2137,61 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 	ShadowPushConstants pushConstants{};
 	pushConstants.viewProj = viewProj;
 	pushConstants.materialIndex = -1;
+	vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
 
-	uint64_t lastObjIndex{ std::numeric_limits<uint64_t>::max() };
+	VkDrawIndexedIndirectCommand *indirectCommands = static_cast<VkDrawIndexedIndirectCommand *>(shadowIndirectBuffers[currentFrame]->map());
 	const uint32_t particleBegin = static_cast<uint32_t>(computeParticlesPushConstants.startingIndex);
 	const uint32_t particleEnd = particleBegin + static_cast<uint32_t>(computeParticlesPushConstants.particleCount);
-	for (uint32_t instanceIndex = 0u; instanceIndex < objInstances.size(); ++instanceIndex)
+
+	for (uint32_t objModelIndex = 0u; objModelIndex < objModelRenderingDataList.size(); ++objModelIndex)
 	{
-		const ObjModelRenderingData &modelData = objModelRenderingDataList[objInstances[instanceIndex].objIndex];
-		const bool isDynamicCaster = instanceIndex < objInstanceDynamicShadow.size() && objInstanceDynamicShadow[instanceIndex];
-		if ((filter == ShadowCasterFilter::STATIC && isDynamicCaster) ||
-			(filter == ShadowCasterFilter::DYNAMIC && !isDynamicCaster))
+		const ObjModelRenderingData &modelData = objModelRenderingDataList[objModelIndex];
+		const uint32_t batchStart = shadowIndirectCursor;
+		uint32_t drawCount{ 0u };
+
+		for (uint32_t instanceIndex = 0u; instanceIndex < objInstances.size(); ++instanceIndex)
 		{
-			continue;
+			if (objInstances[instanceIndex].objIndex != objModelIndex)
+			{
+				continue;
+			}
+
+			const bool isDynamicCaster = instanceIndex < objInstanceDynamicShadow.size() && objInstanceDynamicShadow[instanceIndex];
+			if ((filter == ShadowCasterFilter::STATIC && isDynamicCaster) ||
+				(filter == ShadowCasterFilter::DYNAMIC && !isDynamicCaster))
+			{
+				continue;
+			}
+
+			// Particle transforms are written by the GPU into the per-frame instance buffer, so the CPU-side transform is stale.
+			const bool isParticle = instanceIndex >= particleBegin && instanceIndex < particleEnd;
+			if (!isParticle && modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
+			{
+				continue;
+			}
+
+			if (shadowIndirectCursor >= shadowIndirectCommandCapacity)
+			{
+				LOGEANDABORT("Shadow indirect command capacity exceeded");
+			}
+			VkDrawIndexedIndirectCommand &command = indirectCommands[shadowIndirectCursor++];
+			command.indexCount = to_u32(modelData.indicesCount);
+			command.instanceCount = 1u;
+			command.firstIndex = 0u;
+			command.vertexOffset = 0;
+			command.firstInstance = instanceIndex;
+			++drawCount;
 		}
 
-		// Instance bounds are tested against this CSM cascade / point-light cube face.
-		// Particle transforms are written by the GPU into the per-frame instance buffer, so the CPU-side transform is stale.
-		const bool isParticle = instanceIndex >= particleBegin && instanceIndex < particleEnd;
-		if (!isParticle && modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
-		{
-			continue;
-		}
-
-		if (instanceIndex == 0u || objInstances[instanceIndex].objIndex != lastObjIndex)
+		if (drawCount > 0u)
 		{
 			const VkBuffer vertexBuffer = modelData.vertexBuffer->getHandle();
 			const VkDeviceSize offset = 0ull;
 			vkCmdBindVertexBuffers(commandBuffer, 0u, 1u, &vertexBuffer, &offset);
 			vkCmdBindIndexBuffer(commandBuffer, modelData.indexBuffer->getHandle(), 0ull, VK_INDEX_TYPE_UINT32);
-			lastObjIndex = objInstances[instanceIndex].objIndex;
+			const VkDeviceSize indirectOffset = static_cast<VkDeviceSize>(batchStart) * sizeof(VkDrawIndexedIndirectCommand);
+			vkCmdDrawIndexedIndirect(commandBuffer, shadowIndirectBuffers[currentFrame]->getHandle(), indirectOffset, drawCount, sizeof(VkDrawIndexedIndirectCommand));
 		}
-
-		vkCmdPushConstants(commandBuffer, pipelineData.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(ShadowPushConstants), &pushConstants);
-		vkCmdDrawIndexed(commandBuffer, to_u32(modelData.indicesCount), 1u, 0u, 0, instanceIndex);
 	}
 }
 
@@ -2060,6 +2201,8 @@ void MainApp::renderShadowMaps()
 	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };
 	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
 	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
+	shadowDrawDataCursor = 0u;
+	shadowIndirectCursor = 0u;
 
 	bool hasDirectionalLight = false;
 	for (const LightData &light : sceneLights)
@@ -2085,14 +2228,15 @@ void MainApp::renderShadowMaps()
 		frameData.commandBuffers[currentFrame][0]->beginRenderPass(*shadowRenderPass.renderPass, framebuffer, extent, clearValues, VK_SUBPASS_CONTENTS_INLINE);
 	};
 
-	// CSM: one pass per cascade. drawGltfShadowCasters/drawObjShadowCasters derive that cascade's orthographic
-	// culling frustum from directionalViewProj[cascade] and reject casters outside that cascade's box.
+	// CSM: one pass per cascade. The shadow caster paths derive that cascade's orthographic culling frustum
+	// from directionalViewProj[cascade] and reject casters outside that cascade's box.
 	if (hasDirectionalLight)
 	{
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
 			beginShadowPass(*csmShadowFramebuffers[currentFrame][cascade], csmExtent);
-			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltf, shadowData.directionalViewProj[cascade], ShadowCasterFilter::ALL);
+			drawGltfStaticShadowCasters(commandBuffer, pipelines.shadowGltfStatic, shadowData.directionalViewProj[cascade]);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltf, shadowData.directionalViewProj[cascade]);
 			drawObjShadowCasters(commandBuffer, pipelines.shadowObj, shadowData.directionalViewProj[cascade], ShadowCasterFilter::ALL);
 			frameData.commandBuffers[currentFrame][0]->endRenderPass();
 		}
@@ -2113,7 +2257,7 @@ void MainApp::renderShadowMaps()
 		{
 			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
 			beginShadowPass(*pointShadowFramebuffers[currentFrame][shadowIndex], pointExtent);
-			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::DYNAMIC);
+			drawGltfShadowCasters(commandBuffer, pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex]);
 			drawObjShadowCasters(commandBuffer, pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::DYNAMIC);
 			frameData.commandBuffers[currentFrame][0]->endRenderPass();
 		}
@@ -2125,6 +2269,8 @@ void MainApp::renderShadowMaps()
 		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_SHADER_READ_BIT);
+	shadowDrawDataBuffers[currentFrame]->flush();
+	shadowIndirectBuffers[currentFrame]->flush();
 	debugUtilEndLabel(commandBuffer);
 }
 
@@ -2158,6 +2304,8 @@ void MainApp::renderStaticPointShadowMaps()
 	CommandBuffer &commandBuffer = *frameData.commandBuffers[currentFrame][0];
 	commandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
 	debugUtilBeginLabel(commandBuffer.getHandle(), "Static point-light shadow maps");
+	shadowDrawDataCursor = 0u;
+	shadowIndirectCursor = 0u;
 
 	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
 	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
@@ -2183,7 +2331,7 @@ void MainApp::renderStaticPointShadowMaps()
 		{
 			const uint32_t shadowIndex = static_cast<uint32_t>(shadowSlot) * pointShadowFaceCount + face;
 			beginShadowPass(*staticPointShadowFramebuffers[shadowIndex]);
-			drawGltfShadowCasters(commandBuffer.getHandle(), pipelines.shadowGltfPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::STATIC);
+			drawGltfStaticShadowCasters(commandBuffer.getHandle(), pipelines.shadowGltfStaticPoint, shadowData.pointViewProj[shadowIndex]);
 			drawObjShadowCasters(commandBuffer.getHandle(), pipelines.shadowObjPoint, shadowData.pointViewProj[shadowIndex], ShadowCasterFilter::STATIC);
 			commandBuffer.endRenderPass();
 		}
@@ -2194,6 +2342,8 @@ void MainApp::renderStaticPointShadowMaps()
 		VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 		VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_SHADER_READ_BIT);
+	shadowDrawDataBuffers[currentFrame]->flush();
+	shadowIndirectBuffers[currentFrame]->flush();
 	debugUtilEndLabel(commandBuffer.getHandle());
 	commandBuffer.end();
 	commandBuffer.submitAndWait(*m_graphicsQueue);
@@ -2661,7 +2811,14 @@ void MainApp::createDescriptorSetLayouts()
 	gltfInstanceBufferLayoutBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT;
 	gltfInstanceBufferLayoutBinding.pImmutableSamplers = nullptr;
 
-	std::vector<VkDescriptorSetLayoutBinding> objectDescriptorSetLayoutBindings{ objInstanceBufferLayoutBinding, gltfInstanceBufferLayoutBinding };
+	VkDescriptorSetLayoutBinding shadowDrawDataBufferLayoutBinding{};
+	shadowDrawDataBufferLayoutBinding.binding = 2u;
+	shadowDrawDataBufferLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	shadowDrawDataBufferLayoutBinding.descriptorCount = 1u;
+	shadowDrawDataBufferLayoutBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	shadowDrawDataBufferLayoutBinding.pImmutableSamplers = nullptr;
+
+	std::vector<VkDescriptorSetLayoutBinding> objectDescriptorSetLayoutBindings{ objInstanceBufferLayoutBinding, gltfInstanceBufferLayoutBinding, shadowDrawDataBufferLayoutBinding };
 	objectDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, objectDescriptorSetLayoutBindings);
 
 	// Post processing descriptor set layout: the TAA resolve samples the history, velocity and scene color images
@@ -3184,7 +3341,9 @@ void MainApp::createShadowPipelines()
 	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };
 	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
 	pipelines.shadowGltf = createShadowPipeline("shadows/gltf_shadow.vert.spv", "shadows/gltf_shadow.frag.spv", true, csmExtent);
+	pipelines.shadowGltfStatic = createShadowPipeline("shadows/gltf_shadow_static.vert.spv", "shadows/gltf_shadow.frag.spv", true, csmExtent);
 	pipelines.shadowGltfPoint = createShadowPipeline("shadows/gltf_shadow.vert.spv", "shadows/gltf_shadow.frag.spv", true, pointExtent);
+	pipelines.shadowGltfStaticPoint = createShadowPipeline("shadows/gltf_shadow_static.vert.spv", "shadows/gltf_shadow.frag.spv", true, pointExtent);
 	pipelines.shadowObj = createShadowPipeline("shadows/obj_shadow.vert.spv", "shadows/obj_shadow.frag.spv", false, csmExtent);
 	pipelines.shadowObjPoint = createShadowPipeline("shadows/obj_shadow.vert.spv", "shadows/obj_shadow.frag.spv", false, pointExtent);
 }
@@ -3615,6 +3774,49 @@ void MainApp::createSSBOs()
 	setDebugUtilsObjectName(device->getHandle(), gltfInstanceBuffer->getHandle(), "gltfInstanceBuffer");
 }
 
+void MainApp::createShadowBatchBuffers()
+{
+	uint32_t maxStaticGltfDrawsPerPass{ 0u };
+	for (const GltfInstance &instance : gltfInstances)
+	{
+		const GltfModelRenderingData &modelData = gltfModelRenderingDataList[instance.modelIndex];
+		for (const vulkr::gltf::Node *node : modelData.gltfModel.linearNodes)
+		{
+			if (!node->mesh)
+			{
+				continue;
+			}
+			const bool nodeIsAnimated = node->index < modelData.animatedNodeFlags.size() && modelData.animatedNodeFlags[node->index];
+			for (const vulkr::gltf::Primitive *primitive : node->mesh->primitives)
+			{
+				const bool isDynamicCaster = node->skin != nullptr || primitive->morphInfo.w > 0u || nodeIsAnimated;
+				if (!isDynamicCaster)
+				{
+					++maxStaticGltfDrawsPerPass;
+				}
+			}
+		}
+	}
+
+	const uint32_t maxShadowPassesPerFrame = shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount;
+	const uint32_t maxObjCommandsPerPass = to_u32(objInstances.size());
+	const uint32_t maxGltfDraws = maxStaticGltfDrawsPerPass > 0u ? maxStaticGltfDrawsPerPass : 1u;
+	shadowDrawDataCapacity = maxShadowPassesPerFrame * maxGltfDraws;
+	shadowIndirectCommandCapacity = maxShadowPassesPerFrame * (maxGltfDraws + maxObjCommandsPerPass);
+	if (shadowIndirectCommandCapacity == 0u)
+	{
+		shadowIndirectCommandCapacity = 1u;
+	}
+
+	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
+	{
+		shadowDrawDataBuffers[frame] = Buffer::createHostVisible(*device, sizeof(ShadowDrawData) * shadowDrawDataCapacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		setDebugUtilsObjectName(device->getHandle(), shadowDrawDataBuffers[frame]->getHandle(), "shadowDrawDataBuffer #" + std::to_string(frame));
+		shadowIndirectBuffers[frame] = Buffer::createHostVisible(*device, sizeof(VkDrawIndexedIndirectCommand) * shadowIndirectCommandCapacity, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+		setDebugUtilsObjectName(device->getHandle(), shadowIndirectBuffers[frame]->getHandle(), "shadowIndirectBuffer #" + std::to_string(frame));
+	}
+}
+
 // Setup and fill the compute shader storage buffers containing the particles
 void MainApp::prepareParticleData()
 {
@@ -3701,8 +3903,8 @@ void MainApp::createDescriptorPool()
 	// hides a missing binding; enumerate the sets instead.
 	const uint32_t setCount{ 4u * maxFramesInFlight + postProcessSetCount + taaFrameCount + 3u + modelCount + gltfMaterialCount + maxFramesInFlight * gltfMeshNodeCount };
 	const uint32_t uniformBufferCount{ 3u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount };
-	const uint32_t storageBufferCount{ 4u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
-	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount + maxFramesInFlight * (shadowCascadeCount + 2u * maxPointShadowLights * pointShadowFaceCount) };
+	const uint32_t storageBufferCount{ 5u * maxFramesInFlight + taaFrameCount + maxFramesInFlight * gltfMeshNodeCount + modelCount + 1u };
+	const uint32_t combinedImageSamplerCount{ 3u * postProcessSetCount + 6u * maxFramesInFlight + textureCount + 5u * combinedMaterialCount + 5u * gltfMaterialCount + 3u * maxFramesInFlight };
 
 	std::vector<VkDescriptorPoolSize> poolSizes{
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformBufferCount },
@@ -3760,10 +3962,12 @@ void MainApp::createDescriptorSets()
 
 		const VkDescriptorBufferInfo objInstanceBufferInfo{ objInstanceBuffers[frame]->getHandle(), 0u, sizeof(ObjInstance) * maxObjInstanceCount };
 		const VkDescriptorBufferInfo gltfInstanceBufferInfo{ gltfInstanceBuffer->getHandle(), 0u, sizeof(GltfInstance) * maxGltfInstanceCount };
+		const VkDescriptorBufferInfo shadowDrawDataBufferInfo{ shadowDrawDataBuffers[frame]->getHandle(), 0u, sizeof(ShadowDrawData) * shadowDrawDataCapacity };
 		objectDescriptorSets[frame]->update(
 		{
 			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, objInstanceBufferInfo),
-			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfInstanceBufferInfo)
+			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gltfInstanceBufferInfo),
+			writeDescriptorBuffer(objectDescriptorSets[frame]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, shadowDrawDataBufferInfo)
 		});
 
 		// Particle Buffer Descriptor Set
