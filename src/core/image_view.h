@@ -33,7 +33,9 @@ class Image;
 class ImageView
 {
 public:
-	ImageView(std::unique_ptr<Image> &&imageToMove, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format = VK_FORMAT_UNDEFINED);
+	ImageView(std::unique_ptr<Image> &&imageToMove, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format = VK_FORMAT_UNDEFINED, uint32_t baseArrayLayer = 0u, uint32_t layerCount = 0u);
+	// Non-owning view over an image owned elsewhere, used to expose individual array layers as framebuffer attachments.
+	ImageView(const Image &imageToView, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format = VK_FORMAT_UNDEFINED, uint32_t baseArrayLayer = 0u, uint32_t layerCount = 0u);
 	~ImageView();
 
 	ImageView(ImageView &&other) = delete;
@@ -50,11 +52,15 @@ public:
 	VkImageSubresourceRange getSubresourceRange() const;
 
 private:
+	void initialize(VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format, uint32_t baseArrayLayer, uint32_t layerCount);
+
 	VkImageView handle{ VK_NULL_HANDLE };
 
 	Device &device;
 
-	std::unique_ptr<Image> image;
+	std::unique_ptr<Image> ownedImage;
+
+	const Image *image{ nullptr };
 
 	VkImageSubresourceRange subresourceRange{};
 };

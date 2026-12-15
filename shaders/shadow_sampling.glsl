@@ -47,9 +47,9 @@ layout(std140, set = 0, binding = 2) uniform ShadowBuffer
 	ShadowData shadowData;
 };
 
-layout(set = 0, binding = 3) uniform sampler2DShadow csmShadowMaps[SHADOW_CASCADE_COUNT];
-layout(set = 0, binding = 4) uniform sampler2DShadow pointShadowMaps[MAX_POINT_SHADOW_LIGHTS * POINT_SHADOW_FACE_COUNT]; // per-frame dynamic layer
-layout(set = 0, binding = 5) uniform sampler2DShadow staticPointShadowMaps[MAX_POINT_SHADOW_LIGHTS * POINT_SHADOW_FACE_COUNT]; // cached static layer
+layout(set = 0, binding = 3) uniform sampler2DArrayShadow csmShadowMaps;
+layout(set = 0, binding = 4) uniform sampler2DArrayShadow pointShadowMaps; // per-frame dynamic layer
+layout(set = 0, binding = 5) uniform sampler2DArrayShadow staticPointShadowMaps; // cached static layer
 
 // Returns 1 for fully lit and 0 for fully occluded. Direct light is attenuated to 0.3 when blocked so the
 // forward/deferred paths match the ray-traced path's ambient term until IBL exists.
@@ -88,7 +88,7 @@ float sampleCascadedShadow(vec3 worldPos, vec3 normal, float viewDepth)
 	{
 		for (int x = -SHADOW_PCF_RADIUS; x <= SHADOW_PCF_RADIUS; ++x)
 		{
-			visibility += texture(csmShadowMaps[nonuniformEXT(cascade)], vec3(uv + vec2(x, y) * texelSize, depth));
+			visibility += texture(csmShadowMaps, vec4(uv + vec2(x, y) * texelSize, float(cascade), depth));
 		}
 	}
 
@@ -140,9 +140,9 @@ float samplePointShadow(vec3 worldPos, vec3 normal, int shadowSlot)
 	{
 		for (int x = -SHADOW_PCF_RADIUS; x <= SHADOW_PCF_RADIUS; ++x)
 		{
-			const vec3 coord3 = vec3(uv + vec2(x, y) * texelSize, depth);
-			const float dynamicSample = texture(pointShadowMaps[nonuniformEXT(faceIndex)], coord3);
-			const float staticSample = texture(staticPointShadowMaps[nonuniformEXT(faceIndex)], coord3);
+			const vec4 coord4 = vec4(uv + vec2(x, y) * texelSize, float(faceIndex), depth);
+			const float dynamicSample = texture(pointShadowMaps, coord4);
+			const float staticSample = texture(staticPointShadowMaps, coord4);
 			visibility += min(dynamicSample, staticSample);
 		}
 	}

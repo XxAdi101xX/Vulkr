@@ -552,23 +552,27 @@ void MainApp::cleanupSwapchain()
 		staticPointShadowFramebuffers[face].reset();
 	}
 
-	// Depth images, after the framebuffers that reference their views
+	// Depth images, after the framebuffers that reference their views. Layer views are released before the
+	// array views that own their images.
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
 		depthImageViews[frame].reset();
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
-			csmShadowViews[frame][cascade].reset();
+			csmShadowLayerViews[frame][cascade].reset();
 		}
 		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
 		{
-			pointShadowViews[frame][face].reset();
+			pointShadowLayerViews[frame][face].reset();
 		}
+		csmShadowViews[frame].reset();
+		pointShadowViews[frame].reset();
 	}
 	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
 	{
-		staticPointShadowViews[face].reset();
+		staticPointShadowLayerViews[face].reset();
 	}
+	staticPointShadowView.reset();
 
 	// Pipelines
 	pipelines.pbr.pipeline.reset();
@@ -2513,53 +2517,53 @@ void MainApp::createShadowResources()
 
 	const VkFormat depthFormat = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
 	const VkImageUsageFlags usageFlags = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	const uint32_t csmLayerCount = shadowCascadeCount;
+	const uint32_t pointShadowLayerCount = maxPointShadowLights * pointShadowFaceCount;
 
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
-		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
+		auto csmImage = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ shadowCascadeSize, shadowCascadeSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY, 1u, csmLayerCount);
+		csmShadowViews[frame] = std::make_unique<ImageView>(std::move(csmImage), VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+		setDebugUtilsObjectName(device->getHandle(), csmShadowViews[frame]->getHandle(), "csmShadowView #" + std::to_string(frame));
+		for (uint32_t cascade = 0u; cascade < csmLayerCount; ++cascade)
 		{
-			auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ shadowCascadeSize, shadowCascadeSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
-			csmShadowViews[frame][cascade] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
-			setDebugUtilsObjectName(device->getHandle(), csmShadowViews[frame][cascade]->getHandle(), "csmShadowView #" + std::to_string(frame) + "-" + std::to_string(cascade));
+			csmShadowLayerViews[frame][cascade] = std::make_unique<ImageView>(*csmShadowViews[frame]->getImage(), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat, cascade, 1u);
+			setDebugUtilsObjectName(device->getHandle(), csmShadowLayerViews[frame][cascade]->getHandle(), "csmShadowLayerView #" + std::to_string(frame) + "-" + std::to_string(cascade));
 		}
 
-		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+		auto pointImage = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY, 1u, pointShadowLayerCount);
+		pointShadowViews[frame] = std::make_unique<ImageView>(std::move(pointImage), VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+		setDebugUtilsObjectName(device->getHandle(), pointShadowViews[frame]->getHandle(), "pointShadowView #" + std::to_string(frame));
+		for (uint32_t face = 0u; face < pointShadowLayerCount; ++face)
 		{
-			auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
-			pointShadowViews[frame][face] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
-			setDebugUtilsObjectName(device->getHandle(), pointShadowViews[frame][face]->getHandle(), "pointShadowView #" + std::to_string(frame) + "-" + std::to_string(face));
+			pointShadowLayerViews[frame][face] = std::make_unique<ImageView>(*pointShadowViews[frame]->getImage(), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat, face, 1u);
+			setDebugUtilsObjectName(device->getHandle(), pointShadowLayerViews[frame][face]->getHandle(), "pointShadowLayerView #" + std::to_string(frame) + "-" + std::to_string(face));
 		}
 	}
 
-	// One shared cached static layer per point-light cube face. It is sampled by every frame and rewritten only
-	// when a light or static caster changes.
-	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
+	// One shared cached static array image containing every point-light cube face. It is sampled by every frame
+	// and rewritten only when a light or static caster changes.
+	auto staticPointShadowImage = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY, 1u, pointShadowLayerCount);
+	staticPointShadowView = std::make_unique<ImageView>(std::move(staticPointShadowImage), VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
+	setDebugUtilsObjectName(device->getHandle(), staticPointShadowView->getHandle(), "staticPointShadowView");
+	for (uint32_t face = 0u; face < pointShadowLayerCount; ++face)
 	{
-		auto image = std::make_unique<Image>(*device, depthFormat, VkExtent3D{ pointShadowMapSize, pointShadowMapSize, 1u }, usageFlags, VMA_MEMORY_USAGE_GPU_ONLY);
-		staticPointShadowViews[face] = std::make_unique<ImageView>(std::move(image), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat);
-		setDebugUtilsObjectName(device->getHandle(), staticPointShadowViews[face]->getHandle(), "staticPointShadowView #" + std::to_string(face));
+		staticPointShadowLayerViews[face] = std::make_unique<ImageView>(*staticPointShadowView->getImage(), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, depthFormat, face, 1u);
+		setDebugUtilsObjectName(device->getHandle(), staticPointShadowLayerViews[face]->getHandle(), "staticPointShadowLayerView #" + std::to_string(face));
 	}
 
-	// Every shadow view is referenced by a descriptor whether or not the corresponding light slot is active.
+	// Every shadow layer is referenced by a descriptor whether or not the corresponding light slot is active.
 	// Put all of them in the sampled layout once so an unused point-light face is never sampled from UNDEFINED.
 	std::vector<VkImageMemoryBarrier2> barriers;
-	barriers.reserve((maxFramesInFlight + 1u) * (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount));
-	const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u };
+	barriers.reserve(maxFramesInFlight * 2u + 1u);
+	const VkImageSubresourceRange csmRange{ VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, csmLayerCount };
+	const VkImageSubresourceRange pointRange{ VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, pointShadowLayerCount };
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 	{
-		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
-		{
-			barriers.push_back(imageMemoryBarrier(csmShadowViews[frame][cascade]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
-		}
-		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
-		{
-			barriers.push_back(imageMemoryBarrier(pointShadowViews[frame][face]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
-		}
+		barriers.push_back(imageMemoryBarrier(csmShadowViews[frame]->getImage()->getHandle(), csmRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
+		barriers.push_back(imageMemoryBarrier(pointShadowViews[frame]->getImage()->getHandle(), pointRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
 	}
-	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
-	{
-		barriers.push_back(imageMemoryBarrier(staticPointShadowViews[face]->getImage()->getHandle(), range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
-	}
+	barriers.push_back(imageMemoryBarrier(staticPointShadowView->getImage()->getHandle(), pointRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT));
 
 	auto &setupCommandBuffer = *frameData.commandBuffers[0][3];
 	setupCommandBuffer.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
@@ -2574,14 +2578,14 @@ void MainApp::createShadowFramebuffers()
 	{
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
-			std::vector<VkImageView> attachments{ csmShadowViews[frame][cascade]->getHandle() };
+			std::vector<VkImageView> attachments{ csmShadowLayerViews[frame][cascade]->getHandle() };
 			csmShadowFramebuffers[frame][cascade] = std::make_unique<Framebuffer>(*device, VkExtent2D{ shadowCascadeSize, shadowCascadeSize }, *shadowRenderPass.renderPass, std::move(attachments));
 			setDebugUtilsObjectName(device->getHandle(), csmShadowFramebuffers[frame][cascade]->getHandle(), "csmShadowFramebuffer #" + std::to_string(frame) + "-" + std::to_string(cascade));
 		}
 
 		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
 		{
-			std::vector<VkImageView> attachments{ pointShadowViews[frame][face]->getHandle() };
+			std::vector<VkImageView> attachments{ pointShadowLayerViews[frame][face]->getHandle() };
 			pointShadowFramebuffers[frame][face] = std::make_unique<Framebuffer>(*device, VkExtent2D{ pointShadowMapSize, pointShadowMapSize }, *shadowRenderPass.renderPass, std::move(attachments));
 			setDebugUtilsObjectName(device->getHandle(), pointShadowFramebuffers[frame][face]->getHandle(), "pointShadowFramebuffer #" + std::to_string(frame) + "-" + std::to_string(face));
 		}
@@ -2589,7 +2593,7 @@ void MainApp::createShadowFramebuffers()
 
 	for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
 	{
-		std::vector<VkImageView> attachments{ staticPointShadowViews[face]->getHandle() };
+		std::vector<VkImageView> attachments{ staticPointShadowLayerViews[face]->getHandle() };
 		staticPointShadowFramebuffers[face] = std::make_unique<Framebuffer>(*device, VkExtent2D{ pointShadowMapSize, pointShadowMapSize }, *shadowRenderPass.renderPass, std::move(attachments));
 		setDebugUtilsObjectName(device->getHandle(), staticPointShadowFramebuffers[face]->getHandle(), "staticPointShadowFramebuffer #" + std::to_string(face));
 	}
@@ -2621,21 +2625,21 @@ void MainApp::createDescriptorSetLayouts()
 	VkDescriptorSetLayoutBinding csmShadowMapsLayoutBinding{};
 	csmShadowMapsLayoutBinding.binding = 3u;
 	csmShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	csmShadowMapsLayoutBinding.descriptorCount = shadowCascadeCount;
+	csmShadowMapsLayoutBinding.descriptorCount = 1u;
 	csmShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	csmShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
 
 	VkDescriptorSetLayoutBinding pointShadowMapsLayoutBinding{};
 	pointShadowMapsLayoutBinding.binding = 4u;
 	pointShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	pointShadowMapsLayoutBinding.descriptorCount = maxPointShadowLights * pointShadowFaceCount;
+	pointShadowMapsLayoutBinding.descriptorCount = 1u;
 	pointShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	pointShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
 
 	VkDescriptorSetLayoutBinding staticPointShadowMapsLayoutBinding{};
 	staticPointShadowMapsLayoutBinding.binding = 5u;
 	staticPointShadowMapsLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	staticPointShadowMapsLayoutBinding.descriptorCount = maxPointShadowLights * pointShadowFaceCount;
+	staticPointShadowMapsLayoutBinding.descriptorCount = 1u;
 	staticPointShadowMapsLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	staticPointShadowMapsLayoutBinding.pImmutableSamplers = nullptr;
 
@@ -3736,28 +3740,18 @@ void MainApp::createDescriptorSets()
 		const VkDescriptorBufferInfo cameraBufferInfo{ cameraBuffers[frame]->getHandle(), 0u, sizeof(CameraData) };
 		const VkDescriptorBufferInfo lightBufferInfo{ lightBuffers[frame]->getHandle(), 0u, sizeof(LightData) * maxLightCount };
 		const VkDescriptorBufferInfo shadowDataBufferInfo{ shadowDataBuffers[frame]->getHandle(), 0u, sizeof(ShadowData) };
-
-		std::array<VkDescriptorImageInfo, shadowCascadeCount> csmShadowImageInfos;
-		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
-		{
-			csmShadowImageInfos[cascade] = { shadowSampler->getHandle(), csmShadowViews[frame][cascade]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		}
-		std::array<VkDescriptorImageInfo, maxPointShadowLights * pointShadowFaceCount> pointShadowImageInfos;
-		std::array<VkDescriptorImageInfo, maxPointShadowLights * pointShadowFaceCount> staticPointShadowImageInfos;
-		for (uint32_t face = 0u; face < maxPointShadowLights * pointShadowFaceCount; ++face)
-		{
-			pointShadowImageInfos[face] = { shadowSampler->getHandle(), pointShadowViews[frame][face]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-			staticPointShadowImageInfos[face] = { shadowSampler->getHandle(), staticPointShadowViews[face]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		}
+		const VkDescriptorImageInfo csmShadowImageInfo{ shadowSampler->getHandle(), csmShadowViews[frame]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		const VkDescriptorImageInfo pointShadowImageInfo{ shadowSampler->getHandle(), pointShadowViews[frame]->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		const VkDescriptorImageInfo staticPointShadowImageInfo{ shadowSampler->getHandle(), staticPointShadowView->getHandle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 
 		globalDescriptorSets[frame]->update(
 		{
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cameraBufferInfo),
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightBufferInfo),
 			writeDescriptorBuffer(globalDescriptorSets[frame]->getHandle(), 2u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, shadowDataBufferInfo),
-			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, csmShadowImageInfos[0], 0u, shadowCascadeCount),
-			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount),
-			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, staticPointShadowImageInfos[0], 0u, maxPointShadowLights * pointShadowFaceCount)
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, csmShadowImageInfo, 0u, 1u),
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pointShadowImageInfo, 0u, 1u),
+			writeDescriptorImage(globalDescriptorSets[frame]->getHandle(), 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, staticPointShadowImageInfo, 0u, 1u)
 		});
 
 		// Object Instance Descriptor Set

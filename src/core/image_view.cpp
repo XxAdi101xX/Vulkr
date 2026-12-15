@@ -27,15 +27,29 @@
 namespace vulkr
 {
 
-ImageView::ImageView(std::unique_ptr<Image> &&imageToMove, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format) :
+ImageView::ImageView(std::unique_ptr<Image> &&imageToMove, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format, uint32_t baseArrayLayer, uint32_t layerCount) :
 	device{ imageToMove->getDevice() },
-	image{ std::move(imageToMove) }
+	ownedImage{ std::move(imageToMove) }
+{
+	image = ownedImage.get();
+	initialize(viewType, aspectMask, format, baseArrayLayer, layerCount);
+}
+
+ImageView::ImageView(const Image &imageToView, VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format, uint32_t baseArrayLayer, uint32_t layerCount) :
+	device{ imageToView.getDevice() },
+	image{ &imageToView }
+{
+	initialize(viewType, aspectMask, format, baseArrayLayer, layerCount);
+}
+
+void ImageView::initialize(VkImageViewType viewType, VkImageCreateFlags aspectMask, VkFormat format, uint32_t baseArrayLayer, uint32_t layerCount)
 {
 	subresourceRange.aspectMask = aspectMask;
 	subresourceRange.baseMipLevel = 0;
 	subresourceRange.levelCount = image->getSubresource().mipLevel;
-	subresourceRange.baseArrayLayer = 0;
-	subresourceRange.layerCount = image->getSubresource().arrayLayer;
+	const uint32_t imageLayerCount = image->getArrayLayerCount() > 0u ? image->getArrayLayerCount() : image->getSubresource().arrayLayer;
+	subresourceRange.baseArrayLayer = baseArrayLayer;
+	subresourceRange.layerCount = layerCount > 0u ? layerCount : imageLayerCount - baseArrayLayer;
 
 	VkImageViewCreateInfo createInfo{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	createInfo.image = image->getHandle();
@@ -53,12 +67,12 @@ ImageView::~ImageView()
 		vkDestroyImageView(device.getHandle(), handle, nullptr);
 	}
 
-	image.reset();
+	ownedImage.reset();
 }
 
 const Image *ImageView::getImage() const
 {
-	return image.get();
+	return image;
 }
 
 const VkImageView &ImageView::getHandle() const

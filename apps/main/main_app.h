@@ -592,14 +592,19 @@ private:
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> color0ImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> materialIndexImageViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> depthImageViews;
-	// Shadow maps: four directional cascades and six faces for every point-light slot, per frame
-	std::array<std::array<std::unique_ptr<ImageView>, shadowCascadeCount>, maxFramesInFlight> csmShadowViews;
-	std::array<std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowViews;
+	// Shadow maps: four directional cascades and six faces for every point-light slot, per frame. Each group is a
+	// 2D array image sampled through one descriptor; the non-owning layer views expose individual layers as
+	// framebuffer attachments.
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> csmShadowViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> pointShadowViews;
+	std::array<std::array<std::unique_ptr<ImageView>, shadowCascadeCount>, maxFramesInFlight> csmShadowLayerViews;
+	std::array<std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowLayerViews;
 	std::array<std::array<std::unique_ptr<Framebuffer>, shadowCascadeCount>, maxFramesInFlight> csmShadowFramebuffers;
 	std::array<std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowFramebuffers;
 	// Cached point-light shadow layer. Unlike the per-frame dynamic maps above, this set is rendered only when
 	// a point light or a static caster changes.
-	std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowViews;
+	std::unique_ptr<ImageView> staticPointShadowView;
+	std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowLayerViews;
 	std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowFramebuffers;
 	bool staticPointShadowDirty{ true };
 	ShadowData shadowData{};
