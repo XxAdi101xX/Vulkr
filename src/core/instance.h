@@ -62,19 +62,13 @@ private:
 	/* The Vulkan instance */
 	VkInstance instance{ VK_NULL_HANDLE };
 
-	/* The required validation layers */
-	const std::vector<const char *> requiredValidationLayers = {
-		"VK_LAYER_KHRONOS_validation",
-		"VK_LAYER_KHRONOS_synchronization2"
-	};
-
 #ifdef VULKR_DEBUG
 	/* Debug utils messenger callback for VK_EXT_Debug_Utils */
 	VkDebugUtilsMessengerEXT debugUtilsMessenger{ VK_NULL_HANDLE };
 #endif // VULKR_DEBUG
 
-	/* Check if requiredValidationLayers are all available */
-	bool checkValidationLayerSupport() const;
+	/* Check if all requested validation layers are available */
+	bool checkValidationLayerSupport(const std::vector<const char *> &layers) const;
 
 	/* Get all required instances */
 	std::vector<const char *> getRequiredInstanceExtensions() const;

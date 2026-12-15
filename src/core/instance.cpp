@@ -24,6 +24,8 @@
 #include "physical_device.h"
 
 #include <array>
+#include <string>
+#include <vector>
 
 #include "common/logger.h"
 #include "common/helpers.h"
@@ -31,12 +33,106 @@
 namespace vulkr
 {
 
+namespace
+{
+
+struct ValidationLayerFlag
+{
+	const char *name;
+	bool enabled;
+};
+
+struct ValidationFeatureFlag
+{
+	const char *name;
+	VkValidationFeatureEnableEXT feature;
+	bool enabled;
+};
+
+struct DebugUtilsSeverityFlag
+{
+	const char *name;
+	VkDebugUtilsMessageSeverityFlagBitsEXT bit;
+	bool enabled;
+};
+
+struct DebugUtilsTypeFlag
+{
+	const char *name;
+	VkDebugUtilsMessageTypeFlagsEXT bit;
+	bool enabled;
+};
+
+// Single source of truth for the validation setup used by Debug builds.
+constexpr std::array<ValidationLayerFlag, 2> validationLayerFlags{
+	ValidationLayerFlag{ "VK_LAYER_KHRONOS_validation", true },
+	ValidationLayerFlag{ "VK_LAYER_KHRONOS_synchronization2", true },
+};
+
+// Best-practices validation grows without bound and hangs once the shadow passes submit their full caster
+// draw set (periodic/CI only). GPU-assisted validation is reserved for on-demand bindless/shader debugging.
+constexpr std::array<ValidationFeatureFlag, 5> validationFeatureFlags{
+	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT", VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT, false },
+	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT", VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT, false },
+	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT", VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT, false },
+	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT", VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT, true },
+	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT, true },
+};
+
+constexpr std::array<DebugUtilsSeverityFlag, 4> debugUtilsSeverityFlags{
+	DebugUtilsSeverityFlag{ "VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT, false },
+	DebugUtilsSeverityFlag{ "VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, false },
+	DebugUtilsSeverityFlag{ "VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, true },
+	DebugUtilsSeverityFlag{ "VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, true },
+};
+
+constexpr std::array<DebugUtilsTypeFlag, 3> debugUtilsTypeFlags{
+	DebugUtilsTypeFlag{ "VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, true },
+	DebugUtilsTypeFlag{ "VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, true },
+	DebugUtilsTypeFlag{ "VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT", VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT, true },
+};
+
+template <typename Flags>
+std::string joinValidationFlagNames(const Flags &flags, bool enabled)
+{
+	std::string result;
+	for (const auto &flag : flags)
+	{
+		if (flag.enabled != enabled)
+		{
+			continue;
+		}
+		if (!result.empty())
+		{
+			result += ", ";
+		}
+		result += flag.name;
+	}
+	return result.empty() ? "none" : result;
+}
+
+std::vector<const char *> enabledValidationLayerNames()
+{
+	std::vector<const char *> layers;
+	for (const ValidationLayerFlag &flag : validationLayerFlags)
+	{
+		if (flag.enabled)
+		{
+			layers.push_back(flag.name);
+		}
+	}
+	return layers;
+}
+
+} // namespace
+
 Instance::Instance(std::string applicationName)
 {
 	VK_CHECK(volkInitialize());
 
 #ifdef VULKR_DEBUG
-	if (!checkValidationLayerSupport())
+	const std::vector<const char *> validationLayers = enabledValidationLayerNames();
+	if (!checkValidationLayerSupport(validationLayers))
 	{
 		LOGEANDABORT("Validation layers are not available when requested!");
 	}
@@ -61,19 +157,17 @@ Instance::Instance(std::string applicationName)
 	};
 
 #ifdef VULKR_DEBUG
-	instanceCreateInfo.enabledLayerCount = to_u32(requiredValidationLayers.size());
-	instanceCreateInfo.ppEnabledLayerNames = requiredValidationLayers.data();
+	instanceCreateInfo.enabledLayerCount = to_u32(validationLayers.size());
+	instanceCreateInfo.ppEnabledLayerNames = validationLayers.data();
 
-	// VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT and VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT can not be enabled at the same time
-	std::array<VkValidationFeatureEnableEXT, 3> validationFeatureToEnable{
-#if 0
-		VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT,
-#else
-		VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT,
-#endif
-		VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT,
-		VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
-	};
+	std::vector<VkValidationFeatureEnableEXT> validationFeatureToEnable;
+	for (const ValidationFeatureFlag &flag : validationFeatureFlags)
+	{
+		if (flag.enabled)
+		{
+			validationFeatureToEnable.push_back(flag.feature);
+		}
+	}
 
 	VkValidationFeaturesEXT validationFeatures{
 		.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
@@ -81,11 +175,29 @@ Instance::Instance(std::string applicationName)
 		.pEnabledValidationFeatures = validationFeatureToEnable.data(),
 	};
 
+	VkDebugUtilsMessageSeverityFlagsEXT messageSeverity{ 0u };
+	for (const DebugUtilsSeverityFlag &flag : debugUtilsSeverityFlags)
+	{
+		if (flag.enabled)
+		{
+			messageSeverity |= flag.bit;
+		}
+	}
+
+	VkDebugUtilsMessageTypeFlagsEXT messageType{ 0u };
+	for (const DebugUtilsTypeFlag &flag : debugUtilsTypeFlags)
+	{
+		if (flag.enabled)
+		{
+			messageType |= flag.bit;
+		}
+	}
+
 	VkDebugUtilsMessengerCreateInfoEXT debugUtilsCreateInfo{
 		.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
 		.pNext = &validationFeatures,
-		.messageSeverity = /*VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | */VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-		.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+		.messageSeverity = messageSeverity,
+		.messageType = messageType,
 		.pfnUserCallback = debugUtilsMessengerCallback,
 	};
 
@@ -98,7 +210,14 @@ Instance::Instance(std::string applicationName)
 
 #ifdef VULKR_DEBUG
 	VK_CHECK(vkCreateDebugUtilsMessengerEXT(instance, &debugUtilsCreateInfo, nullptr, &debugUtilsMessenger));
-	LOGD("Validation layer enabled");
+	LOGD("Validation layers enabled: {}", joinValidationFlagNames(validationLayerFlags, true));
+	LOGW("Validation layers disabled: {}", joinValidationFlagNames(validationLayerFlags, false));
+	LOGD("Validation features enabled: {}", joinValidationFlagNames(validationFeatureFlags, true));
+	LOGW("Validation features disabled: {}", joinValidationFlagNames(validationFeatureFlags, false));
+	LOGD("Debug utils severities enabled: {}", joinValidationFlagNames(debugUtilsSeverityFlags, true));
+	LOGD("Debug utils severities disabled: {}", joinValidationFlagNames(debugUtilsSeverityFlags, false));
+	LOGD("Debug utils message types enabled: {}", joinValidationFlagNames(debugUtilsTypeFlags, true));
+	LOGD("Debug utils message types disabled: {}", joinValidationFlagNames(debugUtilsTypeFlags, false));
 #endif // VULKR_DEBUG
 }
 
@@ -115,7 +234,7 @@ VkInstance Instance::getHandle() const
 	return instance;
 }
 
-bool Instance::checkValidationLayerSupport() const
+bool Instance::checkValidationLayerSupport(const std::vector<const char *> &layers) const
 {
 	uint32_t layerCount;
 	vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
@@ -123,7 +242,7 @@ bool Instance::checkValidationLayerSupport() const
 	std::vector<VkLayerProperties> availableLayers(layerCount);
 	vkEnumerateInstanceLayerProperties(&layerCount, availableLayers.data());
 
-	for (const char *layerName : requiredValidationLayers)
+	for (const char *layerName : layers)
 	{
 		bool layerFound = false;
 
