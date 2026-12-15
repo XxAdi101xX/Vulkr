@@ -104,11 +104,6 @@ constexpr uint32_t shadowCascadeSize{ 2048u };
 constexpr uint32_t maxPointShadowLights{ 4u };
 constexpr uint32_t pointShadowFaceCount{ 6u };
 constexpr uint32_t pointShadowMapSize{ 256u };
-#ifdef VULKR_DEBUG
-constexpr bool disableShadowMapsByDefault{ true };
-#else
-constexpr bool disableShadowMapsByDefault{ false };
-#endif
 
 #ifdef VULKR_DEBUG
 constexpr uint32_t particlesPerAttractor{ 64u };
@@ -655,7 +650,7 @@ private:
 
 	RenderingTechnique activeRenderingTechnique{ RenderingTechnique::FORWARD };
 	bool temporalAntiAliasingEnabled{ false };
-	bool shadowMapsDisabled{ disableShadowMapsByDefault };
+	bool shadowMapsDisabled{ false };
 
 	RasterizationPushConstants rasterizationPushConstants;
 	RaytracingPushConstants raytracingPushConstants;
