@@ -148,6 +148,17 @@ set_target_properties(tinygltf PROPERTIES
 )
 set_property(TARGET tinygltf PROPERTY FOLDER "ThirdParty")
 
+# glaze (header-only JSON library)
+set(GLAZE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/glaze)
+add_library(glaze INTERFACE)
+target_include_directories(glaze INTERFACE ${GLAZE_DIR}/include)
+target_compile_features(glaze INTERFACE cxx_std_23)
+if(MSVC)
+    # Glaze requires the conformant preprocessor and strict conformance on MSVC
+    target_compile_options(glaze INTERFACE /Zc:preprocessor /permissive- /Zc:lambda)
+endif()
+set_property(TARGET glaze PROPERTY FOLDER "ThirdParty")
+
 # Basis Universal
 add_library(basis_universal INTERFACE)
 set(BASISU_DIR ${CMAKE_CURRENT_SOURCE_DIR}/basis_universal)
