@@ -23,7 +23,13 @@
 cmake_minimum_required(VERSION 3.10)
 project(vulkr)
 
-set (CMAKE_CXX_STANDARD 20)
+# C++26. CMake has no cxx_std_26 mapping for MSVC yet (MSVC has no /std:c++26 switch; C++26
+# features are enabled through /std:c++latest), so provide the missing flag mapping.
+if(MSVC)
+    set (CMAKE_CXX26_STANDARD_COMPILE_OPTION "-std:c++latest")
+    set (CMAKE_CXX26_EXTENSION_COMPILE_OPTION "-std:c++latest")
+endif()
+set (CMAKE_CXX_STANDARD 26)
 set (CMAKE_CXX_STANDARD_REQUIRED ON)
 set (CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
