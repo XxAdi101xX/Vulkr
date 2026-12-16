@@ -12,6 +12,7 @@
 
 #include <stb_image.h>
 
+#include <array>
 #include <cstring>
 
 #include "core/device.h"
@@ -29,6 +30,25 @@ namespace
 std::string toStdString(const tg3_str &str)
 {
 	return str.data ? std::string(str.data, str.len) : std::string();
+}
+
+bool isExtensionImplemented(const std::string &extension)
+{
+	// Extensions implemented by this loader; add to this list as support is added
+	const std::array<const char *, 4> kImplementedExtensions{
+		"KHR_texture_basisu",
+		"KHR_materials_pbrSpecularGlossiness",
+		"KHR_materials_unlit",
+		"KHR_materials_emissive_strength"
+	};
+	for (const char *implemented : kImplementedExtensions)
+	{
+		if (extension == implemented)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 const tg3_extension *findExtension(const tg3_extras_ext &ext, const char *name)
@@ -2230,6 +2250,11 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 	{
 		const std::string extension = toStdString(gltfModel.extensions_used[i]);
 		extensions.push_back(extension);
+
+		if (!isExtensionImplemented(extension))
+		{
+			LOGW("glTF file {} uses unimplemented extension {}; it will be ignored", filename, extension);
+		}
 
 		// If this model uses basis universal compressed textures, we need to transcode them
 		// So we need to initialize that transcoder once

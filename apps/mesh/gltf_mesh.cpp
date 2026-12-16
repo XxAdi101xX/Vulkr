@@ -24,6 +24,7 @@
 
 #include "gltf_mesh.h"
 
+#include <array>
 #include <fstream>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -43,6 +44,20 @@ namespace
 std::string toStdString(const tg3_str &str)
 {
 	return str.data ? std::string(str.data, str.len) : std::string();
+}
+
+bool isExtensionImplemented(const std::string &extension)
+{
+	// Extensions implemented by this loader; add to this list as support is added
+	const std::array<const char *, 0> kImplementedExtensions{};
+	for (const char *implemented : kImplementedExtensions)
+	{
+		if (extension == implemented)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void logGltfErrors(const tg3_error_stack &errors, const std::string &path)
@@ -364,6 +379,15 @@ MergedMeshAsset loadMergedMeshAsset(const std::string &filePath)
 		tg3_model_free(&model);
 		tg3_error_stack_free(&errors);
 		LOGEANDABORT("Failed to load the glTF asset {}", filePath);
+	}
+
+	for (uint32_t i = 0; i < model.extensions_used_count; ++i)
+	{
+		const std::string extension = toStdString(model.extensions_used[i]);
+		if (!isExtensionImplemented(extension))
+		{
+			LOGW("glTF asset {} uses unimplemented extension {}; it will be ignored", filePath, extension);
+		}
 	}
 
 	MergedMeshAsset asset;

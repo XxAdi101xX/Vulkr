@@ -139,7 +139,7 @@ Device::Device(std::unique_ptr<PhysicalDevice> &&selectedPhysicalDevice, VkSurfa
 		featureChain = &meshShaderFeatures;
 	}
 
-	// The Vulkan 1.0 features that the engine requires; all of them are core features that desktop GPUs support
+	// The Vulkan 1.0 features that the engine requires
 	VkPhysicalDeviceFeatures engineVulkan10Features{
 		.geometryShader = VK_TRUE,
 		.multiDrawIndirect = VK_TRUE,

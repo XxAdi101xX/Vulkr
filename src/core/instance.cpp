@@ -69,12 +69,12 @@ constexpr std::array<ValidationLayerFlag, 2> validationLayerFlags{
 	ValidationLayerFlag{ "VK_LAYER_KHRONOS_synchronization2", true },
 };
 
-// Best-practices validation grows without bound and hangs once the shadow passes submit their full caster
-// draw set (periodic/CI only). GPU-assisted validation is reserved for on-demand bindless/shader debugging.
 constexpr std::array<ValidationFeatureFlag, 5> validationFeatureFlags{
+	// GPU - assisted validation is reserved for on - demand bindless / shader debugging.
 	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT", VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT, false },
 	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT", VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT, false },
 	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT", VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT, false },
+	// Best-practices validation grows without bound and hangs once the shadow passes submit their full caster draw set. 
 	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT", VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT, true },
 	ValidationFeatureFlag{ "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT, true },
 };
