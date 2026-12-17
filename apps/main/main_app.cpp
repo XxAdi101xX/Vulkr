@@ -530,11 +530,12 @@ void parseSceneDirectionalLight(const glz::generic &node, LightData &light)
 	light.color = glm::vec3(1.0f);
 	sceneJsonGetVec3(node, "color", light.color);
 
-	// The file authors directional irradiance, while the engine's directional shader applies a 0.01 unit
-	// scale, so pre-multiply to keep the effective irradiance equal to the scene file's value.
+	// The file authors directional irradiance, while the engine's directional shader applies
+	// directionalIntensityShaderScale, so pre-multiply to keep the effective irradiance equal to the scene
+	// file's value.
 	float irradiance = 1.0f;
 	sceneJsonGetNumber(node, "irradiance", irradiance);
-	light.intensity = irradiance * 100.0f;
+	light.intensity = irradiance / directionalIntensityShaderScale;
 
 	// The scene format orients the light by the direction it travels (-Z in its local space). The engine's
 	// directional light stores the direction toward the light as azimuth/elevation angles.
@@ -544,12 +545,12 @@ void parseSceneDirectionalLight(const glz::generic &node, LightData &light)
 	float azimuth = std::atan2(towardLight.x, towardLight.z);
 	if (azimuth < 0.0f)
 	{
-		azimuth += 6.28318530717958647692f;
+		azimuth += tau;
 	}
 	const float elevation = std::asin(glm::clamp(towardLight.y, -1.0f, 1.0f));
 	light.rotation = glm::vec2(glm::degrees(azimuth), glm::degrees(elevation));
 	// The angular size drives the PCSS penumbra estimate.
-	float angularSize = 1.0f;
+	float angularSize = defaultDirectionalAngularSizeDegrees;
 	sceneJsonGetNumber(node, "angularSize", angularSize);
 	light.lightSize.y = glm::radians(std::max(angularSize, 0.0f));
 }
@@ -571,10 +572,10 @@ void parseSceneSpotLight(const glz::generic &node, LightData &light, const std::
 	light.direction = glm::normalize(glm::mat3_cast(rotation) * glm::vec3(0.0f, 0.0f, -1.0f));
 
 	float innerAngle = 0.0f;
-	float outerAngle = 90.0f;
+	float outerAngle = defaultSpotOuterAngleDegrees;
 	sceneJsonGetNumber(node, "innerAngle", innerAngle);
 	sceneJsonGetNumber(node, "outerAngle", outerAngle);
-	outerAngle = glm::clamp(outerAngle, 0.0f, 180.0f);
+	outerAngle = glm::clamp(outerAngle, 0.0f, maxSpotOuterAngleDegrees);
 	innerAngle = glm::clamp(innerAngle, 0.0f, outerAngle);
 	light.coneCos = glm::vec2(std::cos(glm::radians(innerAngle)), std::cos(glm::radians(outerAngle)));
 
@@ -582,7 +583,7 @@ void parseSceneSpotLight(const glz::generic &node, LightData &light, const std::
 	sceneJsonGetNumber(node, "range", range);
 	light.range = std::max(range, 0.0f);
 
-	float radius = 0.02f;
+	float radius = defaultLightEmitterRadius;
 	sceneJsonGetNumber(node, "radius", radius);
 	light.lightSize.x = std::max(radius, 0.0f);
 
@@ -1656,7 +1657,7 @@ void MainApp::animateWusonInstances()
 		return;
 	}
 
-	const float deltaAngle = 6.28318530718f / static_cast<float>(wusonInstanceCount);
+	const float deltaAngle = tau / static_cast<float>(wusonInstanceCount);
 	const float wusonLength = 3.f;
 	const float radius = wusonLength / (2.f * sin(deltaAngle / 2.0f));
 	const float time = std::chrono::duration<float, std::chrono::seconds::period>(drawingTimer->elapsed()).count();
@@ -2017,7 +2018,7 @@ void MainApp::updateShadowData()
 		}
 	}
 
-	shadowData.cascadeParams = glm::vec4(0.0f, 0.03f, 1.0f / static_cast<float>(shadowCascadeSize), 0.0f);
+	shadowData.cascadeParams = glm::vec4(0.0f, shadowNormalBiasWorld, csmShadowTexelSize, 0.0f);
 
 	// CSM frustum construction. Each cascade gets an orthographic light matrix fitted around one camera slice;
 	// the same matrix is used to render that cascade's shadow map and to cull casters for it.
@@ -2032,20 +2033,20 @@ void MainApp::updateShadowData()
 		const float farClip = camera.getClipFar();
 		// Keep the depth range wide enough to include casters between the light and the camera slice, not just the
 		// slice itself. Culling uses these planes, so an off-screen occluder must remain inside the volume.
-		const float lightViewDistance = farClip * 2.0f + 100.0f;
-		const float lightDepthFar = lightViewDistance * 2.0f + 200.0f;
+		const float lightViewDistance = farClip * shadowCascadeViewDistanceScale + shadowCascadeViewDistanceMargin;
+		const float lightDepthFar = lightViewDistance * shadowCascadeDepthScale + shadowCascadeDepthMargin;
+		const float lightDepthRange = lightDepthFar - shadowMapNearPlane;
 		// Store the depth bias in world units. The orthographic depth range is large so off-screen casters
 		// between the sun and the camera slice are included, so a fixed normalized bias would erase small shadows.
-		const float directionalDepthBiasWorld = 0.005f;
-		shadowData.cascadeParams.x = directionalDepthBiasWorld / (lightDepthFar - 0.1f);
-		shadowData.cascadeParams.w = lightDepthFar - 0.1f;
+		shadowData.cascadeParams.x = shadowDepthBiasWorld / lightDepthRange;
+		shadowData.cascadeParams.w = lightDepthRange;
 		float cascadeNear = nearClip;
 		for (uint32_t cascade = 0u; cascade < shadowCascadeCount; ++cascade)
 		{
 			const float p = static_cast<float>(cascade + 1u) / static_cast<float>(shadowCascadeCount);
 			const float logSplit = nearClip * std::pow(farClip / nearClip, p);
 			const float uniformSplit = nearClip + (farClip - nearClip) * p;
-			const float cascadeFar = glm::mix(uniformSplit, logSplit, 0.85f);
+			const float cascadeFar = glm::mix(uniformSplit, logSplit, shadowCascadeLogBlend);
 			shadowData.cascadeSplits[cascade] = cascadeFar;
 
 			std::array<glm::vec3, 8> corners;
@@ -2065,7 +2066,7 @@ void MainApp::updateShadowData()
 			}
 			center /= static_cast<float>(corners.size());
 
-			const glm::vec3 lightUp = std::abs(glm::dot(lightDirection, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
+			const glm::vec3 lightUp = std::abs(glm::dot(lightDirection, glm::vec3(0.0f, 1.0f, 0.0f))) > shadowUpVectorParallelThreshold
 				? glm::vec3(1.0f, 0.0f, 0.0f)
 				: glm::vec3(0.0f, 1.0f, 0.0f);
 			const glm::mat4 lightView = glm::lookAt(center + lightDirection * lightViewDistance, center, lightUp);
@@ -2082,7 +2083,7 @@ void MainApp::updateShadowData()
 			// Snap the light-space bounds to whole texels to keep cascade edges from crawling as the camera moves.
 			float extentX = maxCorner.x - minCorner.x;
 			float extentY = maxCorner.y - minCorner.y;
-			const float texelSize = std::max(std::max(extentX, extentY) / static_cast<float>(shadowCascadeSize), 1e-4f);
+			const float texelSize = std::max(std::max(extentX, extentY) / static_cast<float>(shadowCascadeSize), shadowCascadeMinTexelSize);
 			minCorner.x = std::floor(minCorner.x / texelSize) * texelSize;
 			minCorner.y = std::floor(minCorner.y / texelSize) * texelSize;
 			extentX = std::ceil(extentX / texelSize) * texelSize;
@@ -2090,7 +2091,7 @@ void MainApp::updateShadowData()
 			maxCorner.x = minCorner.x + extentX;
 			maxCorner.y = minCorner.y + extentY;
 
-			const float nearPlane = 0.1f;
+			const float nearPlane = shadowMapNearPlane;
 			const float farPlane = lightDepthFar;
 			const glm::mat4 lightProjection = glm::ortho(minCorner.x, maxCorner.x, minCorner.y, maxCorner.y, nearPlane, farPlane);
 			shadowData.directionalViewProj[cascade] = lightProjection * lightView;
@@ -2119,12 +2120,12 @@ void MainApp::updateShadowData()
 			continue;
 		}
 
-		const float nearPlane = 0.1f;
-		const float farPlane = 50.0f;
+		const float nearPlane = shadowMapNearPlane;
+		const float farPlane = shadowMapDefaultFarPlane;
 		shadowData.pointLightPosition[shadowSlot] = glm::vec4(light.position, light.lightSize.x);
-		shadowData.pointLightParams[shadowSlot] = glm::vec4(nearPlane, farPlane, 0.005f, 1.0f / static_cast<float>(pointShadowMapSize));
+		shadowData.pointLightParams[shadowSlot] = glm::vec4(nearPlane, farPlane, shadowDepthBiasWorld, pointShadowTexelSize);
 
-		const glm::mat4 pointProjection = glm::perspective(glm::radians(90.0f), 1.0f, nearPlane, farPlane);
+		const glm::mat4 pointProjection = glm::perspective(glm::radians(cubeShadowFaceFovDegrees), 1.0f, nearPlane, farPlane);
 		for (uint32_t face = 0u; face < pointShadowFaceCount; ++face)
 		{
 			const glm::mat4 pointView = glm::lookAt(light.position, light.position + cubeFaceDirections[face], cubeFaceUps[face]);
@@ -2143,10 +2144,10 @@ void MainApp::updateShadowData()
 			continue;
 		}
 
-		const float nearPlane = 0.1f;
-		const float farPlane = light.range > 0.0f ? std::max(light.range, nearPlane + 0.1f) : 50.0f;
-		const glm::mat4 spotProjection = glm::perspective(glm::radians(90.0f), 1.0f, nearPlane, farPlane);
-		shadowData.spotParams[shadowSlot] = glm::vec4(nearPlane, farPlane, 0.005f, 1.0f / static_cast<float>(spotShadowMapSize));
+		const float nearPlane = shadowMapNearPlane;
+		const float farPlane = light.range > 0.0f ? std::max(light.range, nearPlane + shadowMapMinDepthSpan) : shadowMapDefaultFarPlane;
+		const glm::mat4 spotProjection = glm::perspective(glm::radians(cubeShadowFaceFovDegrees), 1.0f, nearPlane, farPlane);
+		shadowData.spotParams[shadowSlot] = glm::vec4(nearPlane, farPlane, shadowDepthBiasWorld, spotShadowTexelSize);
 		for (uint32_t face = 0u; face < spotShadowFaceCount; ++face)
 		{
 			const glm::mat4 spotView = glm::lookAt(light.position, light.position + cubeFaceDirections[face], cubeFaceUps[face]);
@@ -2553,7 +2554,7 @@ void MainApp::renderShadowMaps()
 	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };
 	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
 	const VkExtent2D spotExtent{ spotShadowMapSize, spotShadowMapSize };
-	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
+	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { shadowMapClearDepth, 0u } } };
 	shadowDrawDataCursor = 0u;
 	shadowIndirectCursor = 0u;
 
@@ -2686,7 +2687,7 @@ void MainApp::renderStaticShadowMaps()
 
 	const VkExtent2D pointExtent{ pointShadowMapSize, pointShadowMapSize };
 	const VkExtent2D spotExtent{ spotShadowMapSize, spotShadowMapSize };
-	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { 1.0f, 0u } } };
+	const std::vector<VkClearValue> clearValues{ VkClearValue{ .depthStencil = { shadowMapClearDepth, 0u } } };
 	const auto beginShadowPass = [&](Framebuffer &framebuffer, VkExtent2D extent)
 	{
 		commandBuffer.memoryBarrier(

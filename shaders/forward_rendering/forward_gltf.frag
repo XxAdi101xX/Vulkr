@@ -212,7 +212,7 @@ void main()
 		float lightDistance;
 		float lightIntensity;
 		const vec3 l = computeLightDirection(lightBuffer.lights[lightIndex], inWorldPos, lightDistance, lightIntensity);
-		if (lightIntensity <= 1e-6)
+		if (lightIntensity <= LIGHT_INTENSITY_EPSILON)
 		{
 			continue;
 		}

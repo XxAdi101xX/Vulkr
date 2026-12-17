@@ -7,6 +7,11 @@
 const int IES_PROFILE_VERTICAL_SAMPLES = 128;
 const int IES_PROFILE_HORIZONTAL_SAMPLES = 128;
 
+const float NO_LIGHT_DISTANCE = 100000.0;
+const float MIN_LIGHT_DISTANCE = 1e-4;
+const float SPOT_CONE_COSINE_EPSILON = 1e-4;
+const float IES_AXIS_PARALLEL_DOT = 0.999;
+
 layout(buffer_reference, std430) readonly buffer IesProfileLut
 {
 	float values[];
@@ -35,14 +40,14 @@ float sampleIesProfile(const IesProfileLut profile, float verticalFraction, floa
 
 vec3 computeLightDirection(const LightData light, vec3 worldPos, out float lightDistance, out float lightIntensity)
 {
-	lightDistance = 100000.0;
+	lightDistance = NO_LIGHT_DISTANCE;
 	lightIntensity = light.intensity;
 
 	if (light.type == LIGHT_TYPE_POINT || light.type == LIGHT_TYPE_SPOT)
 	{
 		const vec3 toLight = light.position - worldPos;
 		const float distance = length(toLight);
-		const float clampedDistance = max(distance, 1e-4);
+		const float clampedDistance = max(distance, MIN_LIGHT_DISTANCE);
 		const vec3 L = toLight / clampedDistance;
 		lightDistance = distance;
 		lightIntensity = light.intensity / (clampedDistance * clampedDistance);
@@ -53,7 +58,7 @@ vec3 computeLightDirection(const LightData light, vec3 worldPos, out float light
 			const vec3 lightToPoint = -L;
 			const float cosAngle = dot(lightToPoint, light.direction);
 			const float cosOuter = light.coneCos.y;
-			const float cosInner = max(light.coneCos.x, cosOuter + 1e-4);
+			const float cosInner = max(light.coneCos.x, cosOuter + SPOT_CONE_COSINE_EPSILON);
 			lightIntensity *= smoothstep(cosOuter, cosInner, cosAngle);
 
 			if (light.iesProfileAddress != 0)
@@ -61,12 +66,12 @@ vec3 computeLightDirection(const LightData light, vec3 worldPos, out float light
 				const float verticalAngle = acos(clamp(cosAngle, -1.0, 1.0));
 				const vec3 axis = normalize(light.direction);
 				// The scene format stores only the beam direction, so use a deterministic tangent frame
-				const vec3 reference = abs(axis.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+				const vec3 reference = abs(axis.y) < IES_AXIS_PARALLEL_DOT ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
 				const vec3 tangent = normalize(cross(reference, axis));
 				const vec3 bitangent = cross(axis, tangent);
 				const float horizontalAngle = atan(dot(lightToPoint, bitangent), dot(lightToPoint, tangent));
-				const float verticalFraction = verticalAngle / 3.14159265358979323846;
-				const float horizontalFraction = horizontalAngle / 6.28318530717958647692 + 0.5;
+				const float verticalFraction = verticalAngle / PI;
+				const float horizontalFraction = horizontalAngle / TAU + 0.5;
 				lightIntensity *= sampleIesProfile(IesProfileLut(light.iesProfileAddress), verticalFraction, horizontalFraction);
 			}
 
@@ -88,7 +93,7 @@ vec3 computeLightDirection(const LightData light, vec3 worldPos, out float light
 		sin(radians(light.rotation.y)),
 		cos(radians(light.rotation.x)) * cos(radians(light.rotation.y))
 	);
-	lightIntensity *= 0.01;
+	lightIntensity *= DIRECTIONAL_INTENSITY_SCALE;
 	return normalize(lightDir);
 }
 

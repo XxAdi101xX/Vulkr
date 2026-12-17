@@ -34,7 +34,11 @@
 #define SHADOW_PCF_SAMPLES 16
 #define SHADOW_PCSS_SEARCH_RADIUS_TEXELS 12.0
 #define SHADOW_PCSS_MIN_RADIUS_TEXELS 2.0
+#define SHADOW_DEPTH_EPSILON 1e-5
 #define SHADOW_CUBE_MIN_AXIS_DOT 0.25
+
+const float SHADOW_GOLDEN_ANGLE = 2.39996322972865332;
+const vec3 INTERLEAVED_GRADIENT_NOISE_MAGIC = vec3(0.06711056, 0.00583715, 52.9829189);
 
 // Matches ShadowData in apps/main/main_app.h (std140).
 struct ShadowData
@@ -71,15 +75,13 @@ layout(set = 0, binding = 12) uniform sampler2DArray staticSpotDepthMaps;
 
 float interleavedGradientNoise(vec2 pixel)
 {
-	const vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-	return fract(magic.z * fract(dot(pixel, magic.xy)));
+	return fract(INTERLEAVED_GRADIENT_NOISE_MAGIC.z * fract(dot(pixel, INTERLEAVED_GRADIENT_NOISE_MAGIC.xy)));
 }
 
 vec2 vogelDiskSample(int index, int count, float rotation)
 {
-	const float goldenAngle = 2.39996322972865332;
 	const float radius = sqrt((float(index) + 0.5) / float(count));
-	const float theta = float(index) * goldenAngle + rotation;
+	const float theta = float(index) * SHADOW_GOLDEN_ANGLE + rotation;
 	return radius * vec2(cos(theta), sin(theta));
 }
 
@@ -88,12 +90,12 @@ vec2 vogelDiskSample(int index, int count, float rotation)
 float perspectiveDepthBias(float nearPlane, float farPlane, float receiverDepth, float worldBias)
 {
 	const float depth = max(receiverDepth, nearPlane);
-	return (nearPlane * farPlane * worldBias) / (max(farPlane - nearPlane, 1e-5) * depth * depth);
+	return (nearPlane * farPlane * worldBias) / (max(farPlane - nearPlane, SHADOW_DEPTH_EPSILON) * depth * depth);
 }
 
 float linearizeShadowDepth(float depth, float nearPlane, float farPlane)
 {
-	return (nearPlane * farPlane) / max(farPlane - depth * (farPlane - nearPlane), 1e-5);
+	return (nearPlane * farPlane) / max(farPlane - depth * (farPlane - nearPlane), SHADOW_DEPTH_EPSILON);
 }
 
 int cubeFaceForDirection(vec3 direction)
@@ -131,8 +133,9 @@ float cubeFaceDepthSlope(vec3 normal, int face)
 	return across / max(abs(axisComponent), SHADOW_CUBE_MIN_AXIS_DOT);
 }
 
-// Returns 1 for fully lit and 0 for fully occluded. Direct light is attenuated to 0.3 when blocked so the
-// forward/deferred paths match the ray-traced path's ambient term until IBL exists.
+// Returns 1 for fully lit and 0 for fully occluded. Direct light is attenuated by
+// SHADOW_OCCLUDED_ATTENUATION when blocked so the forward/deferred paths match the ray-traced path's ambient
+// term until IBL exists.
 float sampleCascadedShadow(vec3 worldPos, vec3 normal, float viewDepth, float angularRadius)
 {
 	int cascade = -1;
@@ -162,7 +165,7 @@ float sampleCascadedShadow(vec3 worldPos, vec3 normal, float viewDepth, float an
 	vec2 uv = coord.xy * 0.5 + 0.5;
 	const float receiverDepth = coord.z - shadowData.cascadeParams.x;
 	const float texelSize = shadowData.cascadeParams.z;
-	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * 6.283185307179586;
+	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * TAU;
 	const float searchRadiusUV = SHADOW_PCSS_SEARCH_RADIUS_TEXELS * texelSize;
 
 	// Blocker search against the raw depth layer.
@@ -229,9 +232,9 @@ float samplePointShadow(vec3 worldPos, vec3 normal, int shadowSlot, float emitte
 		return 1.0;
 	}
 	const float slope = cubeFaceDepthSlope(normal, face);
-	const float slopeBiasPerUV = biasScale * slope * (2.0 * clip.w / max(projectionScale, 1e-5));
+	const float slopeBiasPerUV = biasScale * slope * (2.0 * clip.w / max(projectionScale, SHADOW_DEPTH_EPSILON));
 	const float texelSize = shadowData.pointLightParams[shadowSlot].w;
-	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * 6.283185307179586;
+	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * TAU;
 	const float maxRadiusUV = SHADOW_PCSS_SEARCH_RADIUS_TEXELS * texelSize;
 
 	// Blocker search against the raw depth layers.
@@ -308,9 +311,9 @@ float sampleSpotShadow(vec3 worldPos, vec3 normal, int shadowSlot, vec3 lightPos
 		return 1.0;
 	}
 	const float slope = cubeFaceDepthSlope(normal, face);
-	const float slopeBiasPerUV = biasScale * slope * (2.0 * clip.w / max(projectionScale, 1e-5));
+	const float slopeBiasPerUV = biasScale * slope * (2.0 * clip.w / max(projectionScale, SHADOW_DEPTH_EPSILON));
 	const float texelSize = shadowData.spotParams[shadowSlot].w;
-	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * 6.283185307179586;
+	const float rotation = interleavedGradientNoise(gl_FragCoord.xy) * TAU;
 	const float maxRadiusUV = SHADOW_PCSS_SEARCH_RADIUS_TEXELS * texelSize;
 
 	// Blocker search against the raw depth layers.
@@ -374,10 +377,10 @@ float shadowVisibility(const LightData light, vec3 worldPos, vec3 normal, float 
 	return sampleCascadedShadow(worldPos, normal, viewDepth, light.lightSize.y);
 }
 
-// Direct-light shadow attenuation. The 0.3 floor mirrors the ray-traced shadow path's ambient contribution.
+// Direct-light shadow attenuation. The floor mirrors the ray-traced shadow path's ambient contribution.
 float shadowFactor(const LightData light, vec3 worldPos, vec3 normal, float viewDepth)
 {
-	return mix(0.3, 1.0, shadowVisibility(light, worldPos, normal, viewDepth));
+	return mix(SHADOW_OCCLUDED_ATTENUATION, 1.0, shadowVisibility(light, worldPos, normal, viewDepth));
 }
 
 #endif // SHADOW_SAMPLING_GLSL

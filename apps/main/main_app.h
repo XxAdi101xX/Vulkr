@@ -71,6 +71,7 @@
 #include <array>
 #include <algorithm>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,6 +117,37 @@ constexpr uint32_t maxSpotShadowLights{ 16u };
 constexpr uint32_t spotShadowFaceCount{ 6u };
 constexpr uint32_t spotShadowMapSize{ 256u };
 static_assert(spotShadowFaceCount == pointShadowFaceCount, "Point and spot cube shadow maps must share the face direction table");
+
+// Shadow projection and filtering tunables. CPU-side depth biases are world-space distances and are converted
+// to NDC in the shadow shader (or normalized by the orthographic depth range for CSM).
+constexpr float tau{ 2.0f * std::numbers::pi_v<float> }; // pi times two
+constexpr float shadowDepthBiasWorld{ 0.005f };
+constexpr float shadowNormalBiasWorld{ 0.03f };
+constexpr float shadowMapNearPlane{ 0.1f };
+constexpr float shadowMapDefaultFarPlane{ 50.0f };
+constexpr float shadowMapMinDepthSpan{ 0.1f };
+constexpr float shadowMapClearDepth{ 1.0f };
+constexpr float cubeShadowFaceFovDegrees{ 90.0f };
+constexpr float shadowCascadeLogBlend{ 0.85f };
+constexpr float shadowCascadeViewDistanceScale{ 2.0f };
+constexpr float shadowCascadeViewDistanceMargin{ 100.0f };
+constexpr float shadowCascadeDepthScale{ 2.0f };
+constexpr float shadowCascadeDepthMargin{ 200.0f };
+constexpr float shadowCascadeMinTexelSize{ 1e-4f };
+constexpr float shadowUpVectorParallelThreshold{ 0.99f };
+constexpr float csmShadowTexelSize{ 1.0f / static_cast<float>(shadowCascadeSize) };
+constexpr float pointShadowTexelSize{ 1.0f / static_cast<float>(pointShadowMapSize) };
+constexpr float spotShadowTexelSize{ 1.0f / static_cast<float>(spotShadowMapSize) };
+
+// Must match DIRECTIONAL_INTENSITY_SCALE in shaders/gpu_types.glsl.
+constexpr float directionalIntensityShaderScale{ 0.01f };
+
+// Scene-format light defaults shared by LightData initialization and scene.json parsing.
+constexpr float defaultLightEmitterRadius{ 0.02f };
+constexpr float defaultDirectionalAngularSizeDegrees{ 1.0f };
+constexpr float defaultDirectionalAngularRadius{ defaultDirectionalAngularSizeDegrees * std::numbers::pi_v<float> / 180.0f };
+constexpr float defaultSpotOuterAngleDegrees{ 90.0f };
+constexpr float maxSpotOuterAngleDegrees{ 180.0f };
 
 #ifdef VULKR_DEBUG
 constexpr uint32_t particlesPerAttractor{ 64u };
@@ -165,7 +197,7 @@ struct LightData
 	glm::vec3 color{ 1.0f, 1.0f, 1.0f };
 	LightType type{ LightType::Point };
 	glm::vec2 rotation{ 75.0f, 40.0f }; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation in degrees
-	glm::vec2 lightSize{ 0.02f, 0.5f * 3.14159265358979323846f / 180.0f }; // x = point/spot emitter radius (world units), y = directional angular radius (radians)
+	glm::vec2 lightSize{ defaultLightEmitterRadius, defaultDirectionalAngularRadius }; // x = point/spot emitter radius (world units), y = directional angular radius (radians)
 	// x = point- or spot-light shadow slot, or -1 when this light has no shadow map. The remaining channels are reserved
 	// for PCSS light-size/softness parameters so the layout does not have to change again.
 	glm::ivec4 shadowInfo{ -1, 0, 0, 0 };

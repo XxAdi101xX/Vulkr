@@ -58,6 +58,15 @@ const int LIGHT_TYPE_POINT = 0;
 const int LIGHT_TYPE_DIRECTIONAL = 1;
 const int LIGHT_TYPE_SPOT = 2;
 
+const float PI = 3.14159265358979323846;
+const float TAU = 2.0 * PI; // pi times two
+
+// Must match directionalIntensityShaderScale in apps/main/main_app.h.
+const float DIRECTIONAL_INTENSITY_SCALE = 0.01;
+const float LIGHT_INTENSITY_EPSILON = 1e-6;
+// Mirrors the ray-traced shadow path's ambient contribution until IBL exists.
+const float SHADOW_OCCLUDED_ATTENUATION = 0.3;
+
 struct LightData
 {
     vec3 position; // used for point and spot light calculations

@@ -41,6 +41,9 @@ layout(push_constant) uniform RaytracingPushConstant
 	int frameSinceViewChange;
 } pushConstant;
 
+const float SHADOW_RAY_T_MIN = 0.001;
+const float SHADOW_RAY_ORIGIN_OFFSET = 0.001;
+
 // Traces an occlusion ray and returns true when the light is blocked
 bool traceShadowRay(vec3 origin, vec3 direction, float tMax)
 {
@@ -55,7 +58,7 @@ bool traceShadowRay(vec3 origin, vec3 direction, float tMax)
 		0,           // sbtRecordStride
 		1,           // missIndex (0 is regular miss while 1 is the shadow miss)
 		origin,      // ray origin
-		0.001,       // ray min range
+		SHADOW_RAY_T_MIN, // ray min range
 		direction,   // ray direction
 		tMax,        // ray max range
 		1            // payload (location = 1)
@@ -113,7 +116,7 @@ vec3 shadeObjObject(RtInstance rtInstance)
 			const vec3 origin = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
 			if (traceShadowRay(origin, L, lightDistance))
 			{
-				attenuation = 0.3;
+				attenuation = SHADOW_OCCLUDED_ATTENUATION;
 			}
 			else
 			{
@@ -289,10 +292,10 @@ vec3 shadeGltfObject(RtInstance rtInstance)
 		const vec3 L = computeLightDirection(lightBuffer.lights[lightIndex], worldPos, lightDistance, lightIntensity);
 
 		float attenuation = 1.0;
-		const vec3 origin = worldPos + normal * 0.001;
+		const vec3 origin = worldPos + normal * SHADOW_RAY_ORIGIN_OFFSET;
 		if (traceShadowRay(origin, L, lightDistance))
 		{
-			attenuation = 0.3;
+			attenuation = SHADOW_OCCLUDED_ATTENUATION;
 		}
 
 		const vec3 H = normalize(viewDir + L);

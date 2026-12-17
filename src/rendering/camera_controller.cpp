@@ -20,8 +20,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#define _USE_MATH_DEFINES
-#include <math.h>
+#include <numbers>
 
 #include "common/helpers.h"
 #include "camera_controller.h"
@@ -263,8 +262,8 @@ void CameraController::handleCursorPositionChange(const MouseInputEvent &mouseIn
 void CameraController::orbit(const MouseInputEvent &mouseInputEvent)
 {
 	// Calculate the rotation magnitude along the x and y axis
-	const float deltaAngleX = static_cast<float>(2.0f * M_PI / camera->getViewport().x);
-	const float deltaAngleY = static_cast<float>(M_PI / camera->getViewport().y);
+	const float deltaAngleX = 2.0f * std::numbers::pi_v<float> / camera->getViewport().x;
+	const float deltaAngleY = std::numbers::pi_v<float> / camera->getViewport().y;
 	const float rotationAngleX = static_cast<float>(lastMousePosition.x - mouseInputEvent.getPositionX()) * deltaAngleX;
 	float rotationAngleY = static_cast<float>(lastMousePosition.y - mouseInputEvent.getPositionY()) * deltaAngleY;
 
