@@ -230,6 +230,10 @@ void main()
 		float lightDistance;
 		float lightIntensity;
 		const vec3 l = computeLightDirection(lightBuffer.lights[lightIndex], sampledPosition, lightDistance, lightIntensity);
+		if (lightIntensity <= 1e-6)
+		{
+			continue;
+		}
 
 		vec3 h = normalize(l + v);
 		float NdotL = clamp(dot(n, l), 0.001, 1.0);

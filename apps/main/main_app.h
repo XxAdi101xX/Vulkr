@@ -105,6 +105,17 @@ constexpr uint32_t shadowCascadeSize{ 2048u };
 constexpr uint32_t maxPointShadowLights{ 4u };
 constexpr uint32_t pointShadowFaceCount{ 6u };
 constexpr uint32_t pointShadowMapSize{ 256u };
+constexpr uint32_t maxSpotShadowLights{ 16u };
+// Spot lights use six 90-degree cube faces like point lights. A single perspective shadow map is enough for
+// narrow spot cones (a half-angle below ~45 degrees fits one face, and one map is still practical up to ~60
+// degrees), but these scene spot lights reach a 90-degree half-angle (a hemisphere), which a single planar
+// projection cannot cover without an extreme FOV and unusably large texels. Using the cube path for every spot
+// keeps one implementation and static/dynamic layer layout; narrow spots such as the entrance spot could use
+// one face instead, trading a second spot-shadow path and less uniform slot layout for fewer passes and less
+// shadow memory.
+constexpr uint32_t spotShadowFaceCount{ 6u };
+constexpr uint32_t spotShadowMapSize{ 256u };
+static_assert(spotShadowFaceCount == pointShadowFaceCount, "Point and spot cube shadow maps must share the face direction table");
 
 #ifdef VULKR_DEBUG
 constexpr uint32_t particlesPerAttractor{ 64u };
@@ -154,8 +165,8 @@ struct LightData
 	glm::vec3 color{ 1.0f, 1.0f, 1.0f };
 	LightType type{ LightType::Point };
 	glm::vec2 rotation{ 75.0f, 40.0f }; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation in degrees
-	glm::vec2 blank{ 0.0f, 0.0f }; // padding
-	// x = point-light shadow slot, or -1 when this light has no shadow map. The remaining channels are reserved
+	glm::vec2 lightSize{ 0.02f, 0.5f * 3.14159265358979323846f / 180.0f }; // x = point/spot emitter radius (world units), y = directional angular radius (radians)
+	// x = point- or spot-light shadow slot, or -1 when this light has no shadow map. The remaining channels are reserved
 	// for PCSS light-size/softness parameters so the layout does not have to change again.
 	glm::ivec4 shadowInfo{ -1, 0, 0, 0 };
 	glm::vec3 direction{ 0.0f, 0.0f, -1.0f }; // Used for spot lights; direction the light travels
@@ -178,10 +189,12 @@ struct ShadowData
 	alignas(16) glm::mat4 directionalViewProj[shadowCascadeCount];
 	alignas(16) glm::mat4 pointViewProj[maxPointShadowLights * pointShadowFaceCount];
 	alignas(16) glm::vec4 cascadeSplits; // Far view depth of each cascade
-	alignas(16) glm::vec4 cascadeParams; // x depth bias, y normal bias, z texel size, w PCSS light size
-	alignas(16) glm::vec4 pointLightPosition[maxPointShadowLights]; // xyz position, w PCSS light size
-	alignas(16) glm::vec4 pointLightParams[maxPointShadowLights]; // x near, y far, z depth bias, w texel size
+	alignas(16) glm::vec4 cascadeParams; // x depth bias (NDC), y normal bias, z texel size, w directional depth range
+	alignas(16) glm::vec4 pointLightPosition[maxPointShadowLights]; // xyz position, w emitter radius
+	alignas(16) glm::vec4 pointLightParams[maxPointShadowLights]; // x near, y far, z world-space depth bias, w texel size
 	alignas(16) glm::vec4 shadowFlags; // x = 1 when shadow sampling is enabled
+	alignas(16) glm::mat4 spotViewProj[maxSpotShadowLights * spotShadowFaceCount];
+	alignas(16) glm::vec4 spotParams[maxSpotShadowLights]; // x near, y far, z world-space depth bias, w texel size
 };
 
 struct ShadowPushConstants
@@ -191,7 +204,7 @@ struct ShadowPushConstants
 	int materialIndex;
 	int padding[3];
 };
-static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount) * sizeof(glm::mat4) + (3u + 2u * maxPointShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
+static_assert(sizeof(ShadowData) == (shadowCascadeCount + maxPointShadowLights * pointShadowFaceCount + maxSpotShadowLights * spotShadowFaceCount) * sizeof(glm::mat4) + (3u + 2u * maxPointShadowLights + maxSpotShadowLights) * sizeof(glm::vec4), "ShadowData must remain std140-compatible with shaders/shadow_sampling.glsl");
 static_assert(sizeof(ShadowPushConstants) == 96u, "ShadowPushConstants must match the shadow shaders");
 
 // Matches ShadowDrawData in shaders/shadows/gltf_shadow_static.vert (std430).
@@ -400,6 +413,10 @@ struct GltfModelRenderingData
 	// Node indices targeted by at least one animation channel. These nodes must update the dynamic point-light
 	// shadow layer even when they are not skinned or morph-targeted.
 	std::vector<bool> animatedNodeFlags;
+	// Whether this model has any static or dynamic primitives; lets dynamic shadow passes skip static-only
+	// models such as Bistro without walking their full node hierarchy for every cube face.
+	bool hasStaticShadowCasters{ false };
+	bool hasDynamicShadowCasters{ false };
 	// Lights imported from the scene.json sitting next to a glTF asset, if one exists. Copied into sceneLights
 	// (transformed by the instance matrix) when the instance is created.
 	std::vector<NamedLight> sceneLighting;
@@ -554,6 +571,7 @@ private:
 	std::unique_ptr<Sampler> gBufferSampler{ nullptr };
 	std::unique_ptr<Sampler> taaSampler{ nullptr }; // Linear filtering, clamped to edge; used to reproject the TAA history
 	std::unique_ptr<Sampler> shadowSampler{ nullptr }; // Comparison sampler for the CSM and point-light depth maps
+	std::unique_ptr<Sampler> shadowDepthSampler{ nullptr }; // Unfiltered raw depth sampler for PCSS blocker search
 
 	std::unique_ptr<SemaphorePool> semaphorePool;
 	std::unique_ptr<FencePool> fencePool;
@@ -632,16 +650,22 @@ private:
 	// framebuffer attachments.
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> csmShadowViews;
 	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> pointShadowViews;
+	std::array<std::unique_ptr<ImageView>, maxFramesInFlight> spotShadowViews;
 	std::array<std::array<std::unique_ptr<ImageView>, shadowCascadeCount>, maxFramesInFlight> csmShadowLayerViews;
 	std::array<std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowLayerViews;
+	std::array<std::array<std::unique_ptr<ImageView>, maxSpotShadowLights * spotShadowFaceCount>, maxFramesInFlight> spotShadowLayerViews;
 	std::array<std::array<std::unique_ptr<Framebuffer>, shadowCascadeCount>, maxFramesInFlight> csmShadowFramebuffers;
 	std::array<std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount>, maxFramesInFlight> pointShadowFramebuffers;
-	// Cached point-light shadow layer. Unlike the per-frame dynamic maps above, this set is rendered only when
-	// a point light or a static caster changes.
+	std::array<std::array<std::unique_ptr<Framebuffer>, maxSpotShadowLights * spotShadowFaceCount>, maxFramesInFlight> spotShadowFramebuffers;
+	// Cached static layers for point-light cube faces and spot projection maps. Unlike the per-frame dynamic
+	// maps above, these are rendered only when a light or a static caster changes.
 	std::unique_ptr<ImageView> staticPointShadowView;
 	std::array<std::unique_ptr<ImageView>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowLayerViews;
 	std::array<std::unique_ptr<Framebuffer>, maxPointShadowLights * pointShadowFaceCount> staticPointShadowFramebuffers;
-	bool staticPointShadowDirty{ true };
+	std::unique_ptr<ImageView> staticSpotShadowView;
+	std::array<std::unique_ptr<ImageView>, maxSpotShadowLights * spotShadowFaceCount> staticSpotShadowLayerViews;
+	std::array<std::unique_ptr<Framebuffer>, maxSpotShadowLights * spotShadowFaceCount> staticSpotShadowFramebuffers;
+	bool staticShadowMapsDirty{ true };
 	ShadowData shadowData{};
 
 	// Per-frame descriptor sets; post-processing and TAA sets use their own rings
@@ -705,8 +729,11 @@ private:
 		PipelineData shadowGltfStatic;
 		PipelineData shadowGltfPoint;
 		PipelineData shadowGltfStaticPoint;
+		PipelineData shadowGltfSpot;
+		PipelineData shadowGltfStaticSpot;
 		PipelineData shadowObj;
 		PipelineData shadowObjPoint;
+		PipelineData shadowObjSpot;
 	} pipelines;
 
 	std::vector<GltfModelRenderingData> gltfModelRenderingDataList;
@@ -793,7 +820,7 @@ private:
 	void createShadowBatchBuffers();
 	void updateShadowData();
 	void renderShadowMaps();
-	void renderStaticPointShadowMaps();
+	void renderStaticShadowMaps();
 	void drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
 	void drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj);
 	void drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter);

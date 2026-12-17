@@ -67,6 +67,10 @@ void main() {
         float lightDistance;
         float lightIntensity;
         const vec3 L = computeLightDirection(lightBuffer.lights[lightIndex], worldPos, lightDistance, lightIntensity);
+        if (lightIntensity <= 1e-6)
+        {
+            continue;
+        }
 
         // Diffuse
         vec3 diffuse = computeDiffuseLambertian(mat, L, N);

@@ -65,8 +65,8 @@ struct LightData
     vec3 color;
     int type; // LIGHT_TYPE_*
     vec2 rotation; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation in degrees
-    vec2 blank; // padding
-    ivec4 shadowInfo; // x = point-light shadow slot, or -1 when the light is not shadowed
+    vec2 lightSize; // x = point/spot emitter radius (world units), y = directional angular radius (radians)
+    ivec4 shadowInfo; // x = point- or spot-light shadow slot, or -1 when the light is not shadowed
     vec3 direction; // Used for spot lights; direction the light travels
     float range; // Used for spot lights; distance cutoff, <= 0 means unlimited
     vec2 coneCos; // Used for spot lights; x = cos(innerAngle), y = cos(outerAngle)
