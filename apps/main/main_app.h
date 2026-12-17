@@ -270,7 +270,6 @@ struct Particle
 	alignas(16) glm::vec4 velocity; // xyz = velocity, w = gradient texture position
 };
 
-//TODO DO I NEED TO ADD PADDING HERE, WE ARE A 4 BYTE VARIABLE AWAY FROM BEING DIVISIBLE BY 4
 struct alignas(16) GltfMaterial
 {
 	glm::vec4 baseColorFactor;

@@ -2695,7 +2695,7 @@ void MainApp::setupCamera()
 {
 	cameraController = std::make_unique<CameraController>(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height);
 	cameraController->getCamera()->setPerspectiveProjection(45.0f, swapchain->getProperties().imageExtent.width / (float)swapchain->getProperties().imageExtent.height, 0.1f, 500.0f);
-	cameraController->getCamera()->setView(glm::vec3(6.0f, 2.5f, 12.0f), glm::vec3(1.25f, 1.0f, 8.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+	cameraController->getCamera()->setView(glm::vec3(-26.368f, 3.581f, 4.543f), glm::vec3(-20.535f, 2.391f, 6.862f), glm::vec3(0.0f, 1.0f, 0.0f));
 }
 
 void MainApp::createMainRenderPass()
@@ -4926,9 +4926,10 @@ void MainApp::createSceneLights()
 	l3.position = glm::vec3(-6.0f, 3.0f, 4.0f);
 	l3.color = glm::vec3(0.2f, 0.5f, 1.0f);
 	l3.intensity = 30.0f;
-	sceneLights.emplace_back(std::move(l1));
-	sceneLights.emplace_back(std::move(l2));
-	sceneLights.emplace_back(std::move(l3));
+	// The manual default lights are disabled given that the scene.json lights are loaded from the bistro glTF models
+	//sceneLights.emplace_back(std::move(l1)); sceneLightNames.emplace_back("DefaultSun");
+	//sceneLights.emplace_back(std::move(l2)); sceneLightNames.emplace_back("OrangePointLight");
+	//sceneLights.emplace_back(std::move(l3)); sceneLightNames.emplace_back("BluePointLight");
 
 	// Directional light uses the CSM maps; point lights are assigned consecutive cube-map slots. Anything beyond
 	// the supported array stays unshadowed instead of wrapping onto another light's maps.
@@ -4967,7 +4968,7 @@ void MainApp::loadModels()
 	};
 
 	const std::vector<std::string> gltfModelFiles{
-		"Bistro.glb",
+		"bistro.gltf",
 		"DamagedHelmet.gltf",
 		"MosquitoInAmber.glb",
 		"WaterBottle.glb",
@@ -5060,7 +5061,7 @@ void MainApp::createSceneInstances()
 	}
 
 	// Specify gltf instances
-	createGltfInstance("Bistro.glb", glm::mat4{ 1.0 });
+	createGltfInstance("bistro.gltf", glm::mat4{ 1.0 });
 	createGltfInstance("DamagedHelmet.gltf", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -2, 3, 0 }));
 	createGltfInstance("MosquitoInAmber.glb", glm::translate(glm::mat4{ 1.0 }, glm::vec3{ -4, 3, 0 }));
 	createGltfInstance("WaterBottle.glb", glm::translate(glm::scale(glm::mat4{ 1.0 }, glm::vec3(4.0)), glm::vec3{ -2, 2, 0 }));
