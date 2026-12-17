@@ -144,6 +144,7 @@ Device::Device(std::unique_ptr<PhysicalDevice> &&selectedPhysicalDevice, VkSurfa
 		.geometryShader = VK_TRUE,
 		.multiDrawIndirect = VK_TRUE,
 		.samplerAnisotropy = VK_TRUE,
+		.textureCompressionBC = VK_TRUE,
 		.fragmentStoresAndAtomics = VK_TRUE,
 		.shaderInt64 = VK_TRUE,
 	};

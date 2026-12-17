@@ -12,7 +12,9 @@
 
 #include <stb_image.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include "core/device.h"
@@ -35,11 +37,12 @@ std::string toStdString(const tg3_str &str)
 bool isExtensionImplemented(const std::string &extension)
 {
 	// Extensions implemented by this loader; add to this list as support is added
-	const std::array<const char *, 4> kImplementedExtensions{
+	const std::array<const char *, 5> kImplementedExtensions{
 		"KHR_texture_basisu",
 		"KHR_materials_pbrSpecularGlossiness",
 		"KHR_materials_unlit",
-		"KHR_materials_emissive_strength"
+		"KHR_materials_emissive_strength",
+		"MSFT_texture_dds"
 	};
 	for (const char *implemented : kImplementedExtensions)
 	{
@@ -224,6 +227,165 @@ std::vector<uint8_t> readFile(const std::string &path)
 		LOGEANDABORT("Could not read glTF image file {}", path);
 	}
 	return data;
+}
+
+struct DdsPixelFormat
+{
+	uint32_t size;
+	uint32_t flags;
+	uint32_t fourCC;
+	uint32_t rgbBitCount;
+	uint32_t rBitMask;
+	uint32_t gBitMask;
+	uint32_t bBitMask;
+	uint32_t aBitMask;
+};
+static_assert(sizeof(DdsPixelFormat) == 32u);
+
+struct DdsHeader
+{
+	uint32_t size;
+	uint32_t flags;
+	uint32_t height;
+	uint32_t width;
+	uint32_t pitchOrLinearSize;
+	uint32_t depth;
+	uint32_t mipMapCount;
+	uint32_t reserved1[11];
+	DdsPixelFormat pixelFormat;
+	uint32_t caps;
+	uint32_t caps2;
+	uint32_t caps3;
+	uint32_t caps4;
+	uint32_t reserved2;
+};
+static_assert(sizeof(DdsHeader) == 124u);
+
+struct DdsHeaderDx10
+{
+	uint32_t dxgiFormat;
+	uint32_t resourceDimension;
+	uint32_t miscFlag;
+	uint32_t arraySize;
+	uint32_t miscFlags2;
+};
+static_assert(sizeof(DdsHeaderDx10) == 20u);
+
+struct DdsImageInfo
+{
+	uint32_t width{ 0u };
+	uint32_t height{ 0u };
+	uint32_t mipLevels{ 1u };
+	VkFormat format{ VK_FORMAT_UNDEFINED };
+	uint32_t blockBytes{ 0u };
+	size_t dataOffset{ 0u };
+	VkDeviceSize dataSize{ 0u };
+};
+
+VkDeviceSize ddsLevelSize(uint32_t width, uint32_t height, uint32_t blockBytes)
+{
+	const VkDeviceSize blocksX = std::max(1u, (width + 3u) / 4u);
+	const VkDeviceSize blocksY = std::max(1u, (height + 3u) / 4u);
+	return blocksX * blocksY * blockBytes;
+}
+
+/* Validate a DX10 DDS image and describe the block-compressed format and mip chain it carries. The glTF shaders decode
+   sRGB in shader code, so sRGB DXGI formats are uploaded as their UNORM Vulkan equivalents like every other glTF image. */
+DdsImageInfo parseDdsImage(const uint8_t *bytes, size_t byteCount, const std::string &imageName)
+{
+	constexpr uint32_t kFourCCDx10 = 0x30315844u; // "DX10"
+	constexpr uint32_t kDdpfFourCC = 0x4u;
+	constexpr uint32_t kDdsdMipMapCount = 0x20000u;
+	constexpr uint32_t kTexture2dDimension = 3u;
+	constexpr uint32_t kCubeMapMiscFlag = 0x4u;
+
+	if (byteCount < sizeof(uint32_t) + sizeof(DdsHeader) + sizeof(DdsHeaderDx10))
+	{
+		LOGEANDABORT("DDS image {} is truncated", imageName);
+	}
+
+	DdsHeader header{};
+	std::memcpy(&header, bytes + sizeof(uint32_t), sizeof(header));
+	if (header.size != sizeof(DdsHeader) || header.pixelFormat.size != sizeof(DdsPixelFormat) ||
+		(header.pixelFormat.flags & kDdpfFourCC) == 0u || header.pixelFormat.fourCC != kFourCCDx10)
+	{
+		LOGEANDABORT("DDS image {} is not a DX10 DDS", imageName);
+	}
+
+	DdsHeaderDx10 dx10{};
+	std::memcpy(&dx10, bytes + sizeof(uint32_t) + sizeof(DdsHeader), sizeof(dx10));
+	if (dx10.resourceDimension != kTexture2dDimension || dx10.arraySize != 1u || (dx10.miscFlag & kCubeMapMiscFlag) != 0u)
+	{
+		LOGEANDABORT("DDS image {} is not a single 2D texture", imageName);
+	}
+
+	DdsImageInfo info;
+	switch (dx10.dxgiFormat)
+	{
+	case 71u: // BC1_UNORM
+	case 72u: // BC1_UNORM_SRGB
+		info.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+		info.blockBytes = 8u;
+		break;
+	case 74u: // BC2_UNORM
+	case 75u: // BC2_UNORM_SRGB
+		info.format = VK_FORMAT_BC2_UNORM_BLOCK;
+		info.blockBytes = 16u;
+		break;
+	case 77u: // BC3_UNORM
+	case 78u: // BC3_UNORM_SRGB
+		info.format = VK_FORMAT_BC3_UNORM_BLOCK;
+		info.blockBytes = 16u;
+		break;
+	case 80u: // BC4_UNORM
+	case 81u: // BC4_UNORM_SRGB
+		info.format = VK_FORMAT_BC4_UNORM_BLOCK;
+		info.blockBytes = 8u;
+		break;
+	case 83u: // BC5_UNORM
+	case 84u: // BC5_UNORM_SRGB
+		info.format = VK_FORMAT_BC5_UNORM_BLOCK;
+		info.blockBytes = 16u;
+		break;
+	case 98u: // BC7_UNORM
+	case 99u: // BC7_UNORM_SRGB
+		info.format = VK_FORMAT_BC7_UNORM_BLOCK;
+		info.blockBytes = 16u;
+		break;
+	default:
+		LOGEANDABORT("DDS image {} uses unsupported DXGI format {}", imageName, dx10.dxgiFormat);
+	}
+
+	info.width = header.width;
+	info.height = header.height;
+	if (info.width == 0u || info.height == 0u)
+	{
+		LOGEANDABORT("DDS image {} has zero dimensions", imageName);
+	}
+
+	uint32_t mipLevels = 1u;
+	if ((header.flags & kDdsdMipMapCount) != 0u && header.mipMapCount > 0u)
+	{
+		mipLevels = header.mipMapCount;
+	}
+	const uint32_t maxMipLevels = static_cast<uint32_t>(std::floor(std::log2(static_cast<float>(std::max(info.width, info.height))))) + 1u;
+	info.mipLevels = std::min(mipLevels, maxMipLevels);
+
+	info.dataOffset = sizeof(uint32_t) + sizeof(DdsHeader) + sizeof(DdsHeaderDx10);
+	uint32_t levelWidth = info.width;
+	uint32_t levelHeight = info.height;
+	for (uint32_t level = 0u; level < info.mipLevels; ++level)
+	{
+		info.dataSize += ddsLevelSize(levelWidth, levelHeight, info.blockBytes);
+		levelWidth = std::max(1u, levelWidth / 2u);
+		levelHeight = std::max(1u, levelHeight / 2u);
+	}
+	if (byteCount - info.dataOffset < info.dataSize)
+	{
+		LOGEANDABORT("DDS image {} is truncated: expected {} payload bytes, found {}", imageName, info.dataSize, byteCount - info.dataOffset);
+	}
+
+	return info;
 }
 
 const uint8_t *bufferViewData(const tg3_model &model, int32_t bufferViewIndex, uint64_t &size)
@@ -652,6 +814,7 @@ void Texture::fromImage(const tg3_image &gltfImage, const tg3_model &model, std:
 	}
 
 	const bool isKtx2 = mimeType == "image/ktx2" || endsWith(uri, ".ktx2");
+	const bool isDds = byteCount >= sizeof(uint32_t) && std::memcmp(bytes, "DDS ", sizeof(uint32_t)) == 0;
 
 	VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -921,6 +1084,136 @@ void Texture::fromImage(const tg3_image &gltfImage, const tg3_model &model, std:
 		stagingBuffer.reset();
 
 		delete[] buffer;
+
+		createSamplerAndView();
+	}
+	else if (isDds)
+	{
+		// DDS images carry GPU-compressed texel data and a full mip chain, so they are copied straight to a block-compressed
+		// image instead of being decoded on the CPU
+		const DdsImageInfo dds = parseDdsImage(bytes, byteCount, imageName);
+		format = dds.format;
+		width = dds.width;
+		height = dds.height;
+		mipLevels = dds.mipLevels;
+
+		VkFormatProperties formatProperties;
+		vkGetPhysicalDeviceFormatProperties(device->getPhysicalDevice().getHandle(), format, &formatProperties);
+		const VkFormatFeatureFlags requiredFeatures = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+		if (!device->getPhysicalDevice().getFeatures().textureCompressionBC ||
+			(formatProperties.optimalTilingFeatures & requiredFeatures) != requiredFeatures)
+		{
+			LOGEANDABORT("The device cannot sample the block-compressed format {} required by glTF DDS image {}", static_cast<int>(format),
+				imageName);
+		}
+
+		VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		bufferInfo.size = dds.dataSize;
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+		VmaAllocationCreateInfo memoryInfo{};
+		memoryInfo.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+
+		std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
+		stagingBuffer->update(bytes + dds.dataOffset, dds.dataSize);
+
+		VkImageCreateInfo imageCreateInfo{};
+		imageCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		imageCreateInfo.imageType = VK_IMAGE_TYPE_2D;
+		imageCreateInfo.format = format;
+		imageCreateInfo.mipLevels = mipLevels;
+		imageCreateInfo.arrayLayers = 1;
+		imageCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+		imageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+		imageCreateInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		imageCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		imageCreateInfo.extent = { width, height, 1 };
+
+		VmaAllocationCreateInfo allocationInfo{};
+		allocationInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+		VK_CHECK(vmaCreateImage(device->getMemoryAllocator(), &imageCreateInfo, &allocationInfo, &image, &allocation, nullptr));
+
+		VkImageSubresourceRange subresourceRange{};
+		subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		subresourceRange.levelCount = mipLevels;
+		subresourceRange.layerCount = 1;
+
+		{
+			VkImageMemoryBarrier2 imageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+			imageMemoryBarrier.pNext = nullptr;
+			imageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			imageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
+			imageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			imageMemoryBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+			imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			imageMemoryBarrier.image = image;
+			imageMemoryBarrier.subresourceRange = subresourceRange;
+
+			VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+			dependencyInfo.pNext = nullptr;
+			dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+			dependencyInfo.imageMemoryBarrierCount = 1u;
+			dependencyInfo.pImageMemoryBarriers = &imageMemoryBarrier;
+			vkCmdPipelineBarrier2KHR(copyCommandBuffer->getHandle(), &dependencyInfo);
+		}
+
+		VkDeviceSize bufferOffset = 0;
+		uint32_t levelWidth = width;
+		uint32_t levelHeight = height;
+		for (uint32_t level = 0u; level < mipLevels; ++level)
+		{
+			const VkBufferImageCopy bufferCopyRegion{
+				.bufferOffset = bufferOffset,
+				.bufferRowLength = 0u,
+				.bufferImageHeight = 0u,
+				.imageSubresource = {
+					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+					.mipLevel = level,
+					.baseArrayLayer = 0u,
+					.layerCount = 1u,
+				},
+				.imageOffset = { 0, 0, 0 },
+				.imageExtent = { levelWidth, levelHeight, 1u },
+			};
+			vkCmdCopyBufferToImage(copyCommandBuffer->getHandle(), stagingBuffer->getHandle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+				&bufferCopyRegion);
+
+			bufferOffset += ddsLevelSize(levelWidth, levelHeight, dds.blockBytes);
+			levelWidth = std::max(1u, levelWidth / 2u);
+			levelHeight = std::max(1u, levelHeight / 2u);
+		}
+
+		{
+			VkImageMemoryBarrier2 imageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+			imageMemoryBarrier.pNext = nullptr;
+			imageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			imageMemoryBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+			imageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			imageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+			imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			imageMemoryBarrier.image = image;
+			imageMemoryBarrier.subresourceRange = subresourceRange;
+
+			VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+			dependencyInfo.pNext = nullptr;
+			dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+			dependencyInfo.imageMemoryBarrierCount = 1u;
+			dependencyInfo.pImageMemoryBarriers = &imageMemoryBarrier;
+			vkCmdPipelineBarrier2KHR(copyCommandBuffer->getHandle(), &dependencyInfo);
+		}
+
+		flushCommandBuffer(device, copyCommandBuffer.get(), copyQueue);
+		copyCommandBuffer.reset();
+
+		stagingBuffer.reset();
 
 		createSamplerAndView();
 	}
@@ -1888,6 +2181,12 @@ void SceneAsset::loadTextures(const tg3_model &gltfModel, vulkr::Device *device,
 
 		// KHR_texture_basisu stores the image source in the texture extension.
 		if (const tg3_extension *extension = findExtension(texture.ext, "KHR_texture_basisu"))
+		{
+			source = valueAsInt(findMember(extension->value, "source"), source);
+		}
+		// MSFT_texture_dds points at a precompressed DDS image; the core source is the web-format fallback, which assets
+		// that only ship DDS leave out.
+		else if (const tg3_extension *extension = findExtension(texture.ext, "MSFT_texture_dds"))
 		{
 			source = valueAsInt(findMember(extension->value, "source"), source);
 		}
