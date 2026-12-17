@@ -138,20 +138,31 @@ struct CameraData
 	alignas(16) glm::mat4 proj;
 };
 
+enum class LightType : int32_t
+{
+	Point = 0,
+	Directional = 1,
+	Spot = 2
+};
+
 struct LightData
 {
-	glm::vec3 position{ 10.0f, 4.3f, 7.1f }; // Used for point lights
+	glm::vec3 position{ 10.0f, 4.3f, 7.1f }; // Used for point and spot lights
 	float intensity{ 35.0f };
 	glm::vec3 color{ 1.0f, 1.0f, 1.0f };
-	int type{ 0 }; // 0: point, 1: directional (infinite)
-	glm::vec2 rotation{ 75.0f, 40.0f }; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation
-	glm::vec2 blank{ 0.0, 0.0 }; // padding
+	LightType type{ LightType::Point };
+	glm::vec2 rotation{ 75.0f, 40.0f }; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation in degrees
+	glm::vec2 blank{ 0.0f, 0.0f }; // padding
 	// x = point-light shadow slot, or -1 when this light has no shadow map. The remaining channels are reserved
 	// for PCSS light-size/softness parameters so the layout does not have to change again.
 	glm::ivec4 shadowInfo{ -1, 0, 0, 0 };
+	glm::vec3 direction{ 0.0f, 0.0f, -1.0f }; // Used for spot lights; direction the light travels
+	float range{ 0.0f }; // Used for spot lights; distance cutoff, <= 0 means unlimited
+	glm::vec2 coneCos{ 0.0f, 0.0f }; // Used for spot lights; x = cos(innerAngle), y = cos(outerAngle)
+	uint64_t iesProfileAddress{ 0ull }; // Buffer device address of the spot's IES photometric LUT, 0 when unused
 	// TODO: to support area lights, look into vector irradiance (Real time rendering page 379) where you can integrate over the various light vectors that an area light emits and convert it into a directional light source  without introducing any errors
 };
-static_assert(sizeof(LightData) == 64u, "LightData must remain std140-compatible with shaders/gpu_types.glsl");
+static_assert(sizeof(LightData) == 96u, "LightData must remain std140-compatible with shaders/gpu_types.glsl");
 
 // Matches ShadowData in shaders/shadow_sampling.glsl (std140).
 struct ShadowData

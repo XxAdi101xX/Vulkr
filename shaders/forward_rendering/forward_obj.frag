@@ -9,6 +9,7 @@
 
 #include "../gpu_types.glsl"
 #include "../pbr.glsl"
+#include "../lighting.glsl"
 #include "../shadow_sampling.glsl"
 
 layout(constant_id = 0) const uint maxLightCount = 100;
@@ -60,30 +61,12 @@ void main() {
 
     vec3 outputValue = vec3(0.0);
 
-    // Vector toward light
-    vec3  L;
-    float lightIntensity;
     const float viewDepth = -(currentFrameCameraBuffer.view * vec4(worldPos, 1.0)).z;
     for (int lightIndex = 0; lightIndex < pushConstant.lightCount; ++lightIndex)
     {
-        lightIntensity = lightBuffer.lights[lightIndex].intensity;
-        if (lightBuffer.lights[lightIndex].type == 0)
-        {
-            vec3  lightDir     = lightBuffer.lights[lightIndex].position - worldPos;
-            float d        = length(lightDir);
-            lightIntensity = lightBuffer.lights[lightIndex].intensity / (d * d);
-            L              = normalize(lightDir);
-        }
-        else if (lightBuffer.lights[lightIndex].type == 1)
-        {   
-            vec3 lightDir = vec3(
-		        sin(radians(lightBuffer.lights[lightIndex].rotation.x)) * cos(radians(lightBuffer.lights[lightIndex].rotation.y)),
-		        sin(radians(lightBuffer.lights[lightIndex].rotation.y)),
-		        cos(radians(lightBuffer.lights[lightIndex].rotation.x)) * cos(radians(lightBuffer.lights[lightIndex].rotation.y))
-	        );
-            L = normalize(lightDir);
-            lightIntensity *= 0.01;
-        }
+        float lightDistance;
+        float lightIntensity;
+        const vec3 L = computeLightDirection(lightBuffer.lights[lightIndex], worldPos, lightDistance, lightIntensity);
 
         // Diffuse
         vec3 diffuse = computeDiffuseLambertian(mat, L, N);

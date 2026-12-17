@@ -54,15 +54,23 @@ struct Particle
 	vec4 velocity; // xyz = velocity, w = gradient texture position
 };
 
+const int LIGHT_TYPE_POINT = 0;
+const int LIGHT_TYPE_DIRECTIONAL = 1;
+const int LIGHT_TYPE_SPOT = 2;
+
 struct LightData
 {
-    vec3 position; // used for point light calculation
+    vec3 position; // used for point and spot light calculations
     float intensity;
     vec3 color;
-    int type; // 0: point, 1: directional (infinite)
-    vec2 rotation; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation
+    int type; // LIGHT_TYPE_*
+    vec2 rotation; // Used for directional lights; represents horizontal (azimuth) and vertical (elevation) rotation in degrees
     vec2 blank; // padding
     ivec4 shadowInfo; // x = point-light shadow slot, or -1 when the light is not shadowed
+    vec3 direction; // Used for spot lights; direction the light travels
+    float range; // Used for spot lights; distance cutoff, <= 0 means unlimited
+    vec2 coneCos; // Used for spot lights; x = cos(innerAngle), y = cos(outerAngle)
+    uint64_t iesProfileAddress; // Buffer device address of the spot's IES photometric LUT, 0 when unused
 };
 
 struct GltfMaterial

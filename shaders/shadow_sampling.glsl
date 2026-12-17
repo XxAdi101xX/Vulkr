@@ -162,8 +162,9 @@ float shadowVisibility(const LightData light, vec3 worldPos, vec3 normal, float 
 		return 1.0;
 	}
 
-	if (light.type == 0)
+	if (light.type == LIGHT_TYPE_POINT || light.type == LIGHT_TYPE_SPOT)
 	{
+		// Spots stay unshadowed in raster paths (slot -1); samplePointShadow returns 1 in that case.
 		return samplePointShadow(worldPos, normal, light.shadowInfo.x);
 	}
 	return sampleCascadedShadow(worldPos, normal, viewDepth);

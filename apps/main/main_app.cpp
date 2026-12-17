@@ -32,6 +32,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include <imgui.h>
 #include <backends/imgui_impl_glfw.h>
@@ -1255,16 +1256,16 @@ void MainApp::drawImGuiInterface()
 	{
 		if (ImGui::BeginTabItem("Scene"))
 		{
-			int selectedRenderingTechnique = static_cast<int>(activeRenderingTechnique);
+			int selectedRenderingTechnique = std::to_underlying(activeRenderingTechnique);
 			std::ostringstream oss;
 			oss.str(""); oss << "Forward Rendering";
-			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, static_cast<int>(RenderingTechnique::FORWARD));
+			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, std::to_underlying(RenderingTechnique::FORWARD));
 			ImGui::SameLine();
 			oss.str(""); oss << "Ray Tracing";
-			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, static_cast<int>(RenderingTechnique::RAY_TRACING));
+			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, std::to_underlying(RenderingTechnique::RAY_TRACING));
 			ImGui::SameLine();
 			oss.str(""); oss << "Deferred Rendering";
-			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, static_cast<int>(RenderingTechnique::DEFERRED));
+			changed |= ImGui::RadioButton(oss.str().c_str(), &selectedRenderingTechnique, std::to_underlying(RenderingTechnique::DEFERRED));
 
 			changed |= ImGui::Checkbox("Temporal anti-aliasing enabled (Forward rendering only)", &temporalAntiAliasingEnabled);
 			changed |= ImGui::Checkbox("Disable CSM and point-light shadow maps", &shadowMapsDisabled);
@@ -1321,11 +1322,20 @@ void MainApp::drawImGuiInterface()
 				oss << "Light " << lightIndex;
 				if (ImGui::CollapsingHeader(oss.str().c_str()))
 				{
+					int type = std::to_underlying(sceneLights[lightIndex].type);
+					const int previousType = type;
 					oss.str(""); oss << "Point" << "##" << lightIndex;
-					changed |= ImGui::RadioButton(oss.str().c_str(), &sceneLights[lightIndex].type, 0);
+					changed |= ImGui::RadioButton(oss.str().c_str(), &type, std::to_underlying(LightType::Point));
 					ImGui::SameLine();
 					oss.str(""); oss << "Directional" << "##" << lightIndex;
-					changed |= ImGui::RadioButton(oss.str().c_str(), &sceneLights[lightIndex].type, 1);
+					changed |= ImGui::RadioButton(oss.str().c_str(), &type, std::to_underlying(LightType::Directional));
+					ImGui::SameLine();
+					oss.str(""); oss << "Spot" << "##" << lightIndex;
+					changed |= ImGui::RadioButton(oss.str().c_str(), &type, std::to_underlying(LightType::Spot));
+					if (type != previousType)
+					{
+						sceneLights[lightIndex].type = static_cast<LightType>(type);
+					}
 
 					oss.str(""); oss << "Position" << "##" << lightIndex;
 					changed |= ImGui::SliderFloat3(oss.str().c_str(), &(sceneLights[lightIndex].position.x), -50.f, 50.f);
@@ -1719,7 +1729,7 @@ void MainApp::updateShadowData()
 	const LightData *directionalLight = nullptr;
 	for (const LightData &light : sceneLights)
 	{
-		if (light.type == 1)
+		if (light.type == LightType::Directional)
 		{
 			directionalLight = &light;
 			break;
@@ -1807,7 +1817,7 @@ void MainApp::updateShadowData()
 	for (const LightData &light : sceneLights)
 	{
 		const int shadowSlot = light.shadowInfo.x;
-		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		if (light.type != LightType::Point || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
 		{
 			continue;
 		}
@@ -2207,7 +2217,7 @@ void MainApp::renderShadowMaps()
 	bool hasDirectionalLight = false;
 	for (const LightData &light : sceneLights)
 	{
-		if (light.type == 1)
+		if (light.type == LightType::Directional)
 		{
 			hasDirectionalLight = true;
 			break;
@@ -2245,7 +2255,7 @@ void MainApp::renderShadowMaps()
 	for (const LightData &light : sceneLights)
 	{
 		const int shadowSlot = light.shadowInfo.x;
-		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		if (light.type != LightType::Point || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
 		{
 			continue;
 		}
@@ -2284,7 +2294,7 @@ void MainApp::renderStaticPointShadowMaps()
 	bool hasShadowedPointLight = false;
 	for (const LightData &light : sceneLights)
 	{
-		if (light.type == 0 && light.shadowInfo.x >= 0 && light.shadowInfo.x < static_cast<int>(maxPointShadowLights))
+		if (light.type == LightType::Point && light.shadowInfo.x >= 0 && light.shadowInfo.x < static_cast<int>(maxPointShadowLights))
 		{
 			hasShadowedPointLight = true;
 			break;
@@ -2322,7 +2332,7 @@ void MainApp::renderStaticPointShadowMaps()
 	for (const LightData &light : sceneLights)
 	{
 		const int shadowSlot = light.shadowInfo.x;
-		if (light.type != 0 || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
+		if (light.type != LightType::Point || shadowSlot < 0 || shadowSlot >= static_cast<int>(maxPointShadowLights))
 		{
 			continue;
 		}
@@ -4563,7 +4573,7 @@ void MainApp::createGltfInstance(const std::string &gltfFileName, glm::mat4 tran
 void MainApp::createSceneLights()
 {
 	LightData l1;
-	l1.type = 1;
+	l1.type = LightType::Directional;
 	l1.intensity = 190.0f;
 	l1.position = glm::vec3(-2.9f, 4.0f, 0.0f);
 	l1.rotation = glm::vec2(75.0f, 40.0f);
@@ -4585,7 +4595,7 @@ void MainApp::createSceneLights()
 	int32_t nextPointShadowSlot = 0;
 	for (LightData &light : sceneLights)
 	{
-		if (light.type == 0)
+		if (light.type == LightType::Point)
 		{
 			light.shadowInfo.x = nextPointShadowSlot < static_cast<int32_t>(maxPointShadowLights) ? nextPointShadowSlot : -1;
 			++nextPointShadowSlot;
