@@ -72,6 +72,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vulkr
@@ -122,6 +123,7 @@ constexpr std::array<glm::vec3, 6> attractors = {
 
 const std::string defaultObjModelFilePath = "../../assets/obj_models/";
 const std::string defaultGltfModelFilePath = "../../assets/gltf_models/";
+const std::string defaultIesProfileFilePath = "../../assets/ies_profiles/";
 
 // #define MULTI_THREAD // TODO: enabling multi-threaded loading tentatively works with rasterization but fails for the raytracing pipeline during the buildTlas second call; still a WIP
 enum class RenderingTechnique
@@ -599,6 +601,9 @@ private:
 	// Setup-only buffers
 	std::unique_ptr<Buffer> gltfInstanceBuffer;
 	std::unique_ptr<Buffer> gltfMaterialsBuffer;
+	// Resampled IES photometric LUTs addressed by LightData::iesProfileAddress
+	std::unique_ptr<Buffer> iesProfileBuffer;
+	std::unordered_map<std::string, uint64_t> iesProfileAddresses;
 
 	std::vector<GltfMaterial> allGltfMaterials{};
 
@@ -787,6 +792,7 @@ private:
 	void createDescriptorSets();
 	void setupNodeDescriptorSet(vulkr::gltf::Node *node, Buffer *morphTargetBuffer);
 	void createSceneLights();
+	void createIesProfiles();
 	void loadGltfModel(const std::string &gltfFilePath);
 	void loadObjModel(const std::string &objFilePath);
 	void createObjInstance(const std::string &objFilePath, glm::mat4 transform);

@@ -24,10 +24,12 @@
 #include <stb_image.h>
 
 #include "main_app.h"
+#include "ies_profile.h"
 #include "platform/platform.h"
 
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <set>
@@ -204,6 +206,18 @@ namespace vulkr
 
 namespace
 {
+std::string toLowerAscii(std::string value)
+{
+	for (char &character : value)
+	{
+		if (character >= 'A' && character <= 'Z')
+		{
+			character = static_cast<char>(character - 'A' + 'a');
+		}
+	}
+	return value;
+}
+
 VertexInputState createObjVertexInputState(bool includeColor)
 {
 	VertexInputState state{};
@@ -644,6 +658,7 @@ void MainApp::cleanupSwapchain()
 	}
 	gltfInstanceBuffer.reset();
 	gltfMaterialsBuffer.reset();
+	iesProfileBuffer.reset();
 
 	// Descriptor Sets
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
@@ -744,6 +759,7 @@ void MainApp::prepare()
 	createShadowFramebuffers();
 
 	initializeImGui();
+	createIesProfiles();
 	loadModels();
 
 	createDescriptorSetLayouts();
@@ -4568,6 +4584,70 @@ void MainApp::createGltfInstance(const std::string &gltfFileName, glm::mat4 tran
 	instance.modelIndex = gltfModelIndex;
 
 	gltfInstances.push_back(std::move(instance));
+}
+
+void MainApp::createIesProfiles()
+{
+	iesProfileAddresses.clear();
+	iesProfileBuffer.reset();
+
+	std::vector<std::string> profileFiles;
+	std::error_code directoryError;
+	for (std::filesystem::directory_iterator it(defaultIesProfileFilePath, directoryError), end; !directoryError && it != end; it.increment(directoryError))
+	{
+		const std::filesystem::directory_entry &entry = *it;
+		std::error_code entryError;
+		if (!entry.is_regular_file(entryError))
+		{
+			continue;
+		}
+		if (toLowerAscii(entry.path().extension().string()) == ".ies")
+		{
+			profileFiles.push_back(entry.path().string());
+		}
+	}
+	if (directoryError)
+	{
+		LOGW("Failed to scan IES profile directory {}: {}", defaultIesProfileFilePath, directoryError.message());
+		return;
+	}
+	std::sort(profileFiles.begin(), profileFiles.end());
+
+	std::vector<std::string> profileNames;
+	std::vector<float> profileData;
+	profileData.reserve(profileFiles.size() * iesProfileSampleCount);
+	for (const std::string &profileFile : profileFiles)
+	{
+		std::vector<float> lut;
+		if (!loadIesProfile(profileFile, lut) || lut.size() != iesProfileSampleCount)
+		{
+			continue;
+		}
+		profileNames.push_back(toLowerAscii(std::filesystem::path(profileFile).filename().string()));
+		profileData.insert(profileData.end(), lut.begin(), lut.end());
+	}
+	if (profileNames.empty())
+	{
+		LOGW("No IES profiles loaded from {}", defaultIesProfileFilePath);
+		return;
+	}
+
+	iesProfileBuffer = Buffer::createHostVisible(
+		*device,
+		profileData.size() * sizeof(float),
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+	setDebugUtilsObjectName(device->getHandle(), iesProfileBuffer->getHandle(), "iesProfileBuffer");
+	iesProfileBuffer->update(profileData.data(), profileData.size() * sizeof(float));
+
+	VkBufferDeviceAddressInfo bufferDeviceAddressInfo{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+	bufferDeviceAddressInfo.buffer = iesProfileBuffer->getHandle();
+	const VkDeviceAddress baseAddress = vkGetBufferDeviceAddress(device->getHandle(), &bufferDeviceAddressInfo);
+	for (size_t i = 0u; i < profileNames.size(); ++i)
+	{
+		const VkDeviceAddress profileAddress = baseAddress + static_cast<VkDeviceAddress>(i * iesProfileSampleCount * sizeof(float));
+		iesProfileAddresses.emplace(profileNames[i], static_cast<uint64_t>(profileAddress));
+	}
+	LOGI("Loaded {} IES profiles from {}", profileNames.size(), defaultIesProfileFilePath);
 }
 
 void MainApp::createSceneLights()
