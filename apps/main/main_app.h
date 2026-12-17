@@ -166,6 +166,12 @@ struct LightData
 };
 static_assert(sizeof(LightData) == 96u, "LightData must remain std140-compatible with shaders/gpu_types.glsl");
 
+struct NamedLight
+{
+	std::string name;
+	LightData light;
+};
+
 // Matches ShadowData in shaders/shadow_sampling.glsl (std140).
 struct ShadowData
 {
@@ -395,6 +401,9 @@ struct GltfModelRenderingData
 	// Node indices targeted by at least one animation channel. These nodes must update the dynamic point-light
 	// shadow layer even when they are not skinned or morph-targeted.
 	std::vector<bool> animatedNodeFlags;
+	// Lights imported from the scene.json sitting next to a glTF asset, if one exists. Copied into sceneLights
+	// (transformed by the instance matrix) when the instance is created.
+	std::vector<NamedLight> sceneLighting;
 };
 
 struct PipelineData
@@ -709,6 +718,8 @@ private:
 	std::vector<bool> objInstanceDynamicShadow;
 	std::vector<GltfInstance> gltfInstances;
 	std::vector<LightData> sceneLights;
+	// Parallel to sceneLights: display names for the ImGui light list
+	std::vector<std::string> sceneLightNames;
 
 	bool haveLightsUpdated{ false };
 
