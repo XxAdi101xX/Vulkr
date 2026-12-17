@@ -22,12 +22,10 @@
 
 #pragma once
 
+#include <cstdint>
+
  // GLM_FORCE_DEPTH_ZERO_TO_ONE defined in CMAKE (GLM 1.x always uses radians)
 #include <glm/glm.hpp>
-#include <glm/gtc/quaternion.hpp>
-#include <glm/gtc/matrix_transform.hpp>
-
-#include "common/vulkan_common.h"
 
 namespace vulkr
 {

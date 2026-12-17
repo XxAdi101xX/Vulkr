@@ -26,7 +26,6 @@
 
 #include "shader_module.h"
 #include "core/device.h"
-#include "common/helpers.h"
 #include "common/logger.h"
 
 namespace vulkr

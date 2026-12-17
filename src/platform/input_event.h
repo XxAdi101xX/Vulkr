@@ -22,8 +22,9 @@
 
 #pragma once
 
+#include <unordered_map>
+
 #include <GLFW/glfw3.h>
-#include "common/vulkan_common.h"
 
 namespace vulkr
 {

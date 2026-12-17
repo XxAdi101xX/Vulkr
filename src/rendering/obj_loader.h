@@ -22,12 +22,12 @@
 
 #pragma once
 
-#include <tiny_obj_loader.h>
-#include <glm/glm.hpp>
-
-#include <unordered_map>
+#include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
+#include <glm/glm.hpp>
 #include <glm/gtx/hash.hpp> // requires GLM_ENABLE_EXPERIMENTAL
 
  /* Obj vertex structure; used in shader so needs to follow alignment rules */

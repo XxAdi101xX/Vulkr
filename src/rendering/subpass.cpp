@@ -21,7 +21,6 @@
  */
 
 #include "subpass.h"
-#include "common/helpers.h"
 
 namespace vulkr
 {

@@ -22,7 +22,8 @@
 
 #pragma once
 
-#include "common/vulkan_common.h"
+#include <memory>
+
 #include "platform/input_event.h"
 #include "camera.h"
 

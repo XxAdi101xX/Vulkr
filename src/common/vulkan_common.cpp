@@ -22,6 +22,10 @@
 
 #include "vulkan_common.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+
 const char *printVkResult(const VkResult result)
 {
 	const char *s = 0;

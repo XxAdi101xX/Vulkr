@@ -23,10 +23,11 @@
 #pragma once
 
 #include "common/vulkan_common.h"
-#include "device.h"
 
 namespace vulkr
 {
+
+class Device;
 
 class FencePool
 {

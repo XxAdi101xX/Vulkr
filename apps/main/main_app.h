@@ -28,7 +28,6 @@
 // Common files
 #include "common/helpers.h"
 #include "common/timer.h"
-#include "common/debug_util.h"
 
 // Core Files
 #include "core/instance.h"
@@ -41,9 +40,7 @@
 #include "core/descriptor_set.h"
 #include "rendering/camera_controller.h"
 #include "rendering/subpass.h"
-#include "rendering/shader_module.h"
 #include "rendering/pipeline_state.h"
-#include "core/pipeline_layout.h"
 #include "core/pipeline.h"
 #include "core/framebuffer.h"
 #include "core/queue.h"
@@ -65,11 +62,9 @@
 
 // GLM
 #include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 
 // C++ Libraries
 #include <array>
-#include <algorithm>
 #include <memory>
 #include <numbers>
 #include <string>

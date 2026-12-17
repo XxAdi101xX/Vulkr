@@ -20,9 +20,13 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <limits>
 #include <numbers>
 
+#include <glm/gtc/matrix_transform.hpp>
+
 #include "common/helpers.h"
+#include "common/logger.h"
 #include "camera_controller.h"
 
 namespace vulkr

@@ -23,7 +23,6 @@
 #include "swapchain.h"
 #include "physical_device.h"
 #include "device.h"
-#include "queue.h"
 #include "image.h"
 
 #include "platform/window.h"

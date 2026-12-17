@@ -22,8 +22,11 @@
 
 #define TINYOBJLOADER_IMPLEMENTATION
 #include "obj_loader.h"
+#include "tiny_obj_loader.h"
 #include "common/logger.h"
 #include "common/helpers.h"
+
+#include <unordered_map>
 
 namespace vulkr
 {

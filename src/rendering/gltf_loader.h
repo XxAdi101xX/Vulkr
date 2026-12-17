@@ -10,19 +10,13 @@
 
 #pragma once
 
-#include <iostream>
-#include <stdlib.h>
 #include <string>
-#include <fstream>
 #include <vector>
 
 #include "common/vulkan_common.h"
 
 #include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
-#include <glm/gtc/type_ptr.hpp>
-
-#include "basisu_transcoder.h"
+#include <glm/gtc/quaternion.hpp>
 
 #include "tiny_gltf_v3.h"
 

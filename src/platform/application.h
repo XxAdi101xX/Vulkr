@@ -22,14 +22,16 @@
 
 #pragma once
 
-#include "common/vulkan_common.h"
 #include "common/timer.h"
-#include "platform/input_event.h"
+
+#include <cstdint>
+#include <string>
 
 namespace vulkr
 {
 
 class Platform;
+class InputEvent;
 
 class Application
 {

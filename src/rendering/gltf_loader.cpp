@@ -16,6 +16,12 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iostream>
+
+#include <glm/gtc/matrix_transform.hpp>
+
+#include "basisu_transcoder.h"
 
 #include "core/device.h"
 #include "core/physical_device.h"

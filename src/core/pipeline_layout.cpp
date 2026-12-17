@@ -23,7 +23,6 @@
 #include "common/helpers.h"
 #include "pipeline_layout.h"
 #include "device.h"
-#include "descriptor_set_layout.h"
 
 namespace vulkr
 {

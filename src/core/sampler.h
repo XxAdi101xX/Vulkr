@@ -23,7 +23,6 @@
 #pragma once
 
 #include <memory>
-#include <vector>
 
 #include "common/vulkan_common.h"
 

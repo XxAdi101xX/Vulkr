@@ -25,10 +25,6 @@
  // Vulkan Common
 #include "common/vulkan_common.h"
 
-// Common files
-#include "common/helpers.h"
-#include "common/debug_util.h"
-
 // Core Files
 #include "core/instance.h"
 #include "core/device.h"
@@ -41,9 +37,7 @@
 #include "core/descriptor_set.h"
 #include "rendering/camera_controller.h"
 #include "rendering/subpass.h"
-#include "rendering/shader_module.h"
 #include "rendering/pipeline_state.h"
-#include "core/pipeline_layout.h"
 #include "core/pipeline.h"
 #include "core/queue.h"
 #include "core/command_pool.h"
@@ -60,17 +54,10 @@
 
 // GLM
 #include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 
 // C++ Libraries
+#include <array>
 #include <chrono>
-#include <iostream>
-#include <algorithm>
-
-// Dear ImGui
-#include <imgui.h>
-#include <backends/imgui_impl_glfw.h>
-#include <backends/imgui_impl_vulkan.h>
 
 // Required for imgui integration, might be able to remove this if there's an alternate integration with volk
 VkInstance g_instanceHandle;

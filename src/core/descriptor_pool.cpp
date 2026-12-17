@@ -22,7 +22,6 @@
 
 #include "descriptor_pool.h"
 #include "device.h"
-#include "descriptor_set.h"
 #include "common/helpers.h"
 
 namespace vulkr

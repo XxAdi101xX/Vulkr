@@ -23,6 +23,17 @@
 #include "fluid_simulation.h"
 #include "platform/platform.h"
 
+#include "common/debug_util.h"
+#include "common/helpers.h"
+#include "core/pipeline_layout.h"
+#include "rendering/shader_module.h"
+
+#include <algorithm>
+
+#include <imgui.h>
+#include <backends/imgui_impl_glfw.h>
+#include <backends/imgui_impl_vulkan.h>
+
 namespace vulkr
 {
 

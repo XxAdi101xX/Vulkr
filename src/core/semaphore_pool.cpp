@@ -21,6 +21,7 @@
  */
 
 #include "semaphore_pool.h"
+#include "device.h"
 
 namespace vulkr
 {

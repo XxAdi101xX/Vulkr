@@ -22,9 +22,6 @@
 
 #pragma once
 
-#include <iostream>
-#include <cstdlib>
-
 #include "logger.h"
 
 #ifdef _DEBUG // Visual Studio defines this for debug builds and NDEBUG for non-debug builds

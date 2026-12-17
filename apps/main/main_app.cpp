@@ -27,6 +27,11 @@
 #include "ies_profile.h"
 #include "platform/platform.h"
 
+#include "common/debug_util.h"
+#include "core/pipeline_layout.h"
+#include "rendering/shader_module.h"
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -36,6 +41,7 @@
 #include <sstream>
 #include <utility>
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glaze/json.hpp>
 
