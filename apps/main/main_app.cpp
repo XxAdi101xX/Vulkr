@@ -2467,7 +2467,10 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 
 	VkDrawIndexedIndirectCommand *indirectCommands = static_cast<VkDrawIndexedIndirectCommand *>(shadowIndirectBuffers[currentFrame]->map());
 	const uint32_t particleBegin = static_cast<uint32_t>(computeParticlesPushConstants.startingIndex);
-	const uint32_t particleEnd = particleBegin + static_cast<uint32_t>(computeParticlesPushConstants.particleCount);
+	const uint32_t particleCount = static_cast<uint32_t>(computeParticlesPushConstants.particleCount);
+	const uint32_t particleEnd = particleBegin + particleCount;
+	const bool hasParticleBatch = particleCount > 0u && particleEnd <= objInstances.size();
+	const uint32_t particleModelIndex = hasParticleBatch ? static_cast<uint32_t>(objInstances[particleBegin].objIndex) : std::numeric_limits<uint32_t>::max();
 
 	for (uint32_t objModelIndex = 0u; objModelIndex < objModelRenderingDataList.size(); ++objModelIndex)
 	{
@@ -2489,9 +2492,15 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 				continue;
 			}
 
-			// Particle transforms are written by the GPU into the per-frame instance buffer, so the CPU-side transform is stale.
+			// Particle transforms are integrated on the GPU, so their instanced transforms cannot be culled
+			// cheaply on the host. They are submitted below as one batched instanced draw instead.
 			const bool isParticle = instanceIndex >= particleBegin && instanceIndex < particleEnd;
-			if (!isParticle && modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
+			if (isParticle)
+			{
+				continue;
+			}
+
+			if (modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
 			{
 				continue;
 			}
@@ -2506,6 +2515,23 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 			command.firstIndex = 0u;
 			command.vertexOffset = 0;
 			command.firstInstance = instanceIndex;
+			++drawCount;
+		}
+
+		// All particle instances share the same model and occupy one contiguous instance range, so a single
+		// instanced indirect draw updates their shadow casters without a per-face CPU loop over every particle.
+		if (hasParticleBatch && filter != ShadowCasterFilter::STATIC && objModelIndex == particleModelIndex)
+		{
+			if (shadowIndirectCursor >= shadowIndirectCommandCapacity)
+			{
+				LOGEANDABORT("Shadow indirect command capacity exceeded");
+			}
+			VkDrawIndexedIndirectCommand &command = indirectCommands[shadowIndirectCursor++];
+			command.indexCount = to_u32(modelData.indicesCount);
+			command.instanceCount = particleCount;
+			command.firstIndex = 0u;
+			command.vertexOffset = 0;
+			command.firstInstance = particleBegin;
 			++drawCount;
 		}
 

@@ -43,6 +43,6 @@ layout(push_constant) uniform ShadowPushConstants
 
 void main()
 {
-	const mat4 modelMatrix = currentFrameObjInstanceBuffer.objInstances[gl_BaseInstance].transform;
+	const mat4 modelMatrix = currentFrameObjInstanceBuffer.objInstances[gl_InstanceIndex].transform;
 	gl_Position = pushConstants.viewProj * modelMatrix * vec4(inPosition, 1.0);
 }
