@@ -25,7 +25,6 @@
 #include "gltf_mesh.h"
 
 #include <array>
-#include <fstream>
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -34,6 +33,7 @@
 
 #include "common/logger.h"
 #include "common/numeric.h"
+#include "rendering/gltf_utils.h"
 
 namespace vulkr
 {
@@ -41,33 +41,7 @@ namespace vulkr
 namespace
 {
 
-std::string toStdString(const tg3_str &str)
-{
-	return str.data ? std::string(str.data, str.len) : std::string();
-}
-
-bool isExtensionImplemented(const std::string &extension)
-{
-	// Extensions implemented by this loader; add to this list as support is added
-	const std::array<const char *, 0> kImplementedExtensions{};
-	for (const char *implemented : kImplementedExtensions)
-	{
-		if (extension == implemented)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-void logGltfErrors(const tg3_error_stack &errors, const std::string &path)
-{
-	for (uint32_t i = 0; i < errors.count; ++i)
-	{
-		const tg3_error_entry &entry = errors.entries[i];
-		LOGE("glTF {} [{}]: {}", path, static_cast<int>(entry.code), entry.message ? entry.message : "(no message)");
-	}
-}
+constexpr std::array<std::string_view, 0> kImplementedExtensions{};
 
 glm::mat4 getNodeMatrix(const tg3_node &node)
 {
@@ -119,17 +93,6 @@ uint32_t readIndex(const tg3_model &model, const tg3_accessor &accessor, size_t 
 	}
 }
 
-int32_t findAttribute(const tg3_primitive &primitive, const char *name)
-{
-	for (uint32_t i = 0; i < primitive.attributes_count; ++i)
-	{
-		if (tg3_str_equals_cstr(primitive.attributes[i].key, name))
-		{
-			return primitive.attributes[i].value;
-		}
-	}
-	return -1;
-}
 
 /* The slot of the material's base colour texture in the bindless array, which is the index of the image it decodes from */
 uint32_t getBaseColorTextureSlot(const tg3_model &model, int32_t materialIndex)
@@ -167,7 +130,7 @@ void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &par
 				LOGEANDABORT("glTF primitive mode {} is not supported; only triangle lists are supported", primitive.mode);
 			}
 
-			const int32_t positionAttribute = findAttribute(primitive, "POSITION");
+			const int32_t positionAttribute = gltf::findAttribute(primitive, "POSITION");
 			if (positionAttribute < 0 || primitive.indices < 0)
 			{
 				continue;
@@ -176,7 +139,7 @@ void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &par
 			const tg3_accessor &positionAccessor = model.accessors[positionAttribute];
 			const tg3_accessor &indexAccessor = model.accessors[primitive.indices];
 			const tg3_accessor *texCoordAccessor{ nullptr };
-			const int32_t texCoordAttribute = findAttribute(primitive, "TEXCOORD_0");
+			const int32_t texCoordAttribute = gltf::findAttribute(primitive, "TEXCOORD_0");
 			if (texCoordAttribute >= 0)
 			{
 				texCoordAccessor = &model.accessors[texCoordAttribute];
@@ -244,60 +207,6 @@ void normalizeMesh(MergedMeshGeometry &meshData)
 	}
 }
 
-std::vector<unsigned char> readFile(const std::string &path)
-{
-	std::ifstream file(path, std::ios::binary | std::ios::ate);
-	if (!file.is_open())
-	{
-		LOGEANDABORT("Could not open glTF image file {}", path);
-	}
-
-	const std::streamsize size = file.tellg();
-	file.seekg(0, std::ios::beg);
-	std::vector<unsigned char> data(static_cast<size_t>(size));
-	if (size > 0 && !file.read(reinterpret_cast<char *>(data.data()), size))
-	{
-		LOGEANDABORT("Could not read glTF image file {}", path);
-	}
-	return data;
-}
-
-std::vector<unsigned char> decodeBase64(const char *data, size_t length)
-{
-	auto decode = [](char c) -> int {
-		if (c >= 'A' && c <= 'Z') return c - 'A';
-		if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-		if (c >= '0' && c <= '9') return c - '0' + 52;
-		if (c == '+') return 62;
-		if (c == '/') return 63;
-		return -1;
-	};
-
-	std::vector<unsigned char> out;
-	out.reserve(length * 3u / 4u);
-	int value = 0;
-	int bits = -8;
-	for (size_t i = 0; i < length; ++i)
-	{
-		if (data[i] == '=')
-		{
-			break;
-		}
-		const int digit = decode(data[i]);
-		if (digit < 0)
-		{
-			continue;
-		}
-		value = (value << 6) | digit;
-		bits += 6;
-		if (bits >= 0)
-		{
-			out.push_back(static_cast<unsigned char>((value >> bits) & 0xff));
-			bits -= 8;
-		}
-	}
-	return out;
-}
 
 std::vector<unsigned char> getImageBytes(const tg3_model &model, const tg3_image &image, const std::string &baseDir)
 {
@@ -309,7 +218,7 @@ std::vector<unsigned char> getImageBytes(const tg3_model &model, const tg3_image
 		return std::vector<unsigned char>(data, data + bufferView.byte_length);
 	}
 
-	const std::string uri = toStdString(image.uri);
+	const std::string uri = gltf::toStdString(image.uri);
 	if (tg3_is_data_uri(uri.data(), static_cast<uint32_t>(uri.size())))
 	{
 		const size_t comma = uri.find(',');
@@ -317,10 +226,10 @@ std::vector<unsigned char> getImageBytes(const tg3_model &model, const tg3_image
 		{
 			LOGEANDABORT("Could not decode the data URI for glTF image {}", uri);
 		}
-		return decodeBase64(uri.data() + comma + 1, uri.size() - comma - 1);
+		return gltf::decodeBase64(uri.data() + comma + 1, uri.size() - comma - 1);
 	}
 
-	return readFile(baseDir.empty() ? uri : baseDir + "/" + uri);
+	return gltf::readFile(baseDir.empty() ? uri : baseDir + "/" + uri);
 }
 
 /* The images are decoded in the order the asset declares them, which is what the shader indexes */
@@ -336,7 +245,7 @@ std::vector<DecodedTexture> extractTextures(const tg3_model &model, const std::s
 
 		if (stbi_is_16_bit_from_memory(bytes.data(), static_cast<int>(bytes.size())))
 		{
-			LOGEANDABORT("The glTF image {} is 16-bit, only 8-bit RGB and RGBA are supported", toStdString(image.uri));
+			LOGEANDABORT("The glTF image {} is 16-bit, only 8-bit RGB and RGBA are supported", gltf::toStdString(image.uri));
 		}
 
 		int width = 0;
@@ -345,7 +254,7 @@ std::vector<DecodedTexture> extractTextures(const tg3_model &model, const std::s
 		unsigned char *pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, &channels, 4);
 		if (!pixels)
 		{
-			LOGEANDABORT("Could not decode the glTF image {}", toStdString(image.uri));
+			LOGEANDABORT("Could not decode the glTF image {}", gltf::toStdString(image.uri));
 		}
 
 		DecodedTexture texture;
@@ -375,7 +284,7 @@ MergedMeshAsset loadMergedMeshAsset(const std::string &filePath)
 	const tg3_error_code parseError = tg3_parse_file(&model, &errors, filePath.c_str(), static_cast<uint32_t>(filePath.size()), &options);
 	if (parseError != TG3_OK)
 	{
-		logGltfErrors(errors, filePath);
+		gltf::logGltfErrors(errors, filePath);
 		tg3_model_free(&model);
 		tg3_error_stack_free(&errors);
 		LOGEANDABORT("Failed to load the glTF asset {}", filePath);
@@ -383,8 +292,8 @@ MergedMeshAsset loadMergedMeshAsset(const std::string &filePath)
 
 	for (uint32_t i = 0; i < model.extensions_used_count; ++i)
 	{
-		const std::string extension = toStdString(model.extensions_used[i]);
-		if (!isExtensionImplemented(extension))
+		const std::string extension = gltf::toStdString(model.extensions_used[i]);
+		if (!gltf::isExtensionImplemented(extension, kImplementedExtensions))
 		{
 			LOGW("glTF asset {} uses unimplemented extension {}; it will be ignored", filePath, extension);
 		}

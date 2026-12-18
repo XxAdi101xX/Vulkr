@@ -116,6 +116,7 @@ set(RENDERING_FILES
     rendering/camera.h
     rendering/camera_controller.h
     rendering/gltf_loader.h
+    rendering/gltf_utils.h
     rendering/obj_loader.h
     rendering/slang_shader_compiler.h
     # Source Files
@@ -128,6 +129,7 @@ set(RENDERING_FILES
     rendering/camera.cpp
     rendering/camera_controller.cpp
     rendering/gltf_loader.cpp
+    rendering/gltf_utils.cpp
     rendering/obj_loader.cpp
     rendering/slang_shader_compiler.cpp
 )

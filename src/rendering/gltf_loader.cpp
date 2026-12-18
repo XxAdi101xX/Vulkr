@@ -9,6 +9,7 @@
 */
 
 #include "gltf_loader.h"
+#include "gltf_utils.h"
 
 #include <stb_image.h>
 
@@ -16,7 +17,6 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <iostream>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -35,30 +35,14 @@ namespace vulkr::gltf
 namespace
 {
 
-std::string toStdString(const tg3_str &str)
-{
-	return str.data ? std::string(str.data, str.len) : std::string();
-}
-
-bool isExtensionImplemented(const std::string &extension)
-{
-	// Extensions implemented by this loader; add to this list as support is added
-	const std::array<const char *, 5> kImplementedExtensions{
-		"KHR_texture_basisu",
-		"KHR_materials_pbrSpecularGlossiness",
-		"KHR_materials_unlit",
-		"KHR_materials_emissive_strength",
-		"MSFT_texture_dds"
-	};
-	for (const char *implemented : kImplementedExtensions)
-	{
-		if (extension == implemented)
-		{
-			return true;
-		}
-	}
-	return false;
-}
+// Extensions implemented by this loader; add to this list as support is added
+constexpr std::array<std::string_view, 5> kImplementedExtensions{
+	"KHR_texture_basisu",
+	"KHR_materials_pbrSpecularGlossiness",
+	"KHR_materials_unlit",
+	"KHR_materials_emissive_strength",
+	"MSFT_texture_dds"
+};
 
 const tg3_extension *findExtension(const tg3_extras_ext &ext, const char *name)
 {
@@ -132,43 +116,6 @@ const tg3_value *arrayElement(const tg3_value *value, uint32_t index)
 	return &value->array_data[index];
 }
 
-std::vector<uint8_t> decodeBase64(const char *data, size_t length)
-{
-	auto decode = [](char c) -> int {
-		if (c >= 'A' && c <= 'Z') return c - 'A';
-		if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-		if (c >= '0' && c <= '9') return c - '0' + 52;
-		if (c == '+') return 62;
-		if (c == '/') return 63;
-		return -1;
-	};
-
-	std::vector<uint8_t> out;
-	out.reserve(length * 3u / 4u);
-	int value = 0;
-	int bits = -8;
-	for (size_t i = 0; i < length; ++i)
-	{
-		const char c = data[i];
-		if (c == '=')
-		{
-			break;
-		}
-		const int digit = decode(c);
-		if (digit < 0)
-		{
-			continue;
-		}
-		value = (value << 6) | digit;
-		bits += 6;
-		if (bits >= 0)
-		{
-			out.push_back(static_cast<uint8_t>((value >> bits) & 0xff));
-			bits -= 8;
-		}
-	}
-	return out;
-}
 
 bool decodeDataUri(const std::string &uri, std::vector<uint8_t> &out, std::string &mimeType)
 {
@@ -217,23 +164,6 @@ bool decodeDataUri(const std::string &uri, std::vector<uint8_t> &out, std::strin
 	return true;
 }
 
-std::vector<uint8_t> readFile(const std::string &path)
-{
-	std::ifstream file(path, std::ios::binary | std::ios::ate);
-	if (!file.is_open())
-	{
-		LOGEANDABORT("Could not open glTF image file {}", path);
-	}
-
-	const std::streamsize size = file.tellg();
-	file.seekg(0, std::ios::beg);
-	std::vector<uint8_t> data(static_cast<size_t>(size));
-	if (size > 0 && !file.read(reinterpret_cast<char *>(data.data()), size))
-	{
-		LOGEANDABORT("Could not read glTF image file {}", path);
-	}
-	return data;
-}
 
 struct DdsPixelFormat
 {
@@ -446,26 +376,6 @@ int32_t accessorStride(const tg3_model &model, const tg3_accessor &accessor)
 	return tg3_accessor_byte_stride(&accessor, bufferView);
 }
 
-int32_t findAttribute(const tg3_primitive &primitive, const char *name)
-{
-	for (uint32_t i = 0; i < primitive.attributes_count; ++i)
-	{
-		if (tg3_str_equals_cstr(primitive.attributes[i].key, name))
-		{
-			return primitive.attributes[i].value;
-		}
-	}
-	return -1;
-}
-
-void logGltfErrors(const tg3_error_stack &errors, const std::string &path)
-{
-	for (uint32_t i = 0; i < errors.count; ++i)
-	{
-		const tg3_error_entry &entry = errors.entries[i];
-		LOGE("glTF {} [{}]: {}", path, static_cast<int>(entry.code), entry.message ? entry.message : "(no message)");
-	}
-}
 
 template <typename T>
 T readUnaligned(const uint8_t *data)
@@ -2556,7 +2466,7 @@ void SceneAsset::loadFromFile(std::string filename, vulkr::Device *device, vulkr
 		const std::string extension = toStdString(gltfModel.extensions_used[i]);
 		extensions.push_back(extension);
 
-		if (!isExtensionImplemented(extension))
+		if (!isExtensionImplemented(extension, kImplementedExtensions))
 		{
 			LOGW("glTF file {} uses unimplemented extension {}; it will be ignored", filename, extension);
 		}

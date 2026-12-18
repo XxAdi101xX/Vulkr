@@ -184,6 +184,7 @@ enum class LightType : int32_t
 	Spot = 2
 };
 
+// Mapped to LightData in shaders/gpu_types.glsl (std140).
 struct LightData
 {
 	glm::vec3 position{ 10.0f, 4.3f, 7.1f }; // Used for point and spot lights
@@ -203,6 +204,7 @@ struct LightData
 };
 static_assert(sizeof(LightData) == 96u, "LightData must remain std140-compatible with shaders/gpu_types.glsl");
 
+// NamedLight is a CPU-only struct that holds a light's name and its LightData.
 struct NamedLight
 {
 	std::string name;
