@@ -51,7 +51,7 @@ Swapchain::Swapchain(
 	LOGI("The following surface formats are available:");
 	for (auto &surfaceFormat : availableSurfaceFormats)
 	{
-		LOGI("  \t{}", to_string(surfaceFormat));
+		LOGI("  \t{}", surfaceFormat);
 	}
 
 	uint32_t presentModeCount{ 0u };
@@ -62,7 +62,7 @@ Swapchain::Swapchain(
 	LOGI("Surface supports the following present modes:");
 	for (auto &presentMode : availablePresentModes)
 	{
-		LOGI("  \t{}", to_string(presentMode));
+		LOGI("  \t{}", presentMode);
 	}
 
 	VkSurfaceCapabilitiesKHR surfaceCapabilities{};
@@ -238,7 +238,7 @@ VkImageUsageFlags Swapchain::chooseImageUsage(
 		}
 		else
 		{
-			LOGW("(Swapchain) Image usage ({}) requested but not supported.", to_string(flag));
+			LOGW("(Swapchain) Image usage ({}) requested but not supported.", flag);
 		}
 	}
 
@@ -264,7 +264,9 @@ VkImageUsageFlags Swapchain::chooseImageUsage(
 	std::string imageUsageList;
 	for (VkImageUsageFlagBits imageUsage : imageUsageFlagSet)
 	{
-		imageUsageList += to_string(imageUsage) + " | ";
+		const std::string_view imageUsageName = to_string(imageUsage);
+		imageUsageList.append(imageUsageName.data(), imageUsageName.size());
+		imageUsageList += " | ";
 	}
 	LOGI("Swapchain image usage flags: {}", imageUsageList);
 
@@ -286,7 +288,7 @@ VkSurfaceTransformFlagBitsKHR Swapchain::choosePreTransform(
 		return requestedTransform;
 	}
 
-	LOGW("(Swapchain) Surface transform '{}' not supported. Selecting '{}'.", to_string(requestedTransform), to_string(currentTransform));
+	LOGW("(Swapchain) Surface transform '{}' not supported. Selecting '{}'.", requestedTransform, currentTransform);
 
 	return currentTransform;
 }
@@ -302,7 +304,7 @@ VkCompositeAlphaFlagBitsKHR Swapchain::chooseCompositeAlpha(VkCompositeAlphaFlag
 	{
 		if (compositeAlpha & supportedCompositeAlpha)
 		{
-			LOGW("(Swapchain) Composite alpha flag '{}' not supported. Defaulting to composite alpha '{}.", to_string(requestedCompositeAlpha), to_string(compositeAlpha));
+			LOGW("(Swapchain) Composite alpha flag '{}' not supported. Defaulting to composite alpha '{}.", requestedCompositeAlpha, compositeAlpha);
 			return compositeAlpha;
 		}
 	}
@@ -327,11 +329,11 @@ VkPresentModeKHR Swapchain::choosePresentMode(VkPresentModeKHR requestedPresentM
 			}
 		}
 
-		LOGW("(Swapchain) Present mode '{}' not supported. Selecting '{}'.", to_string(requestedPresentMode), to_string(chosenPresentMode));
+		LOGW("(Swapchain) Present mode '{}' not supported. Selecting '{}'.", requestedPresentMode, chosenPresentMode);
 		return chosenPresentMode;
 	}
 
-	LOGI("(Swapchain) Present mode selected: {}", to_string(requestedPresentMode));
+	LOGI("(Swapchain) Present mode selected: {}", requestedPresentMode);
 	return *presentModeIt;
 }
 

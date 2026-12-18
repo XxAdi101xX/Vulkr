@@ -96,7 +96,7 @@ VkResult checkImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat fo
 	{
 		// Properties successfully retrieved
 		VkImageFormatProperties props = formatProperties.imageFormatProperties;
-		LOGD("Printing mage format properties for {}", to_string(format));
+		LOGD("Printing mage format properties for {}", format);
 		LOGD("Max extent: {} x {} x {}", props.maxExtent.width, props.maxExtent.height, props.maxExtent.depth);
 		LOGD("Max mip levels: {}", props.maxMipLevels);
 		LOGD("Max array layers: {}", props.maxArrayLayers);

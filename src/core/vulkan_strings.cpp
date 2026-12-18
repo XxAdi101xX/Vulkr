@@ -19,7 +19,7 @@
 
 namespace vulkr
 {
-std::string to_string(VkFormat format)
+std::string_view to_string(VkFormat format)
 {
 	switch (format)
 	{
@@ -289,7 +289,7 @@ std::string to_string(VkFormat format)
 		return "VK_FORMAT_INVALID";
 	}
 }
-std::string to_string(VkPresentModeKHR present_mode)
+std::string_view to_string(VkPresentModeKHR present_mode)
 {
 	switch (present_mode)
 	{
@@ -309,7 +309,7 @@ std::string to_string(VkPresentModeKHR present_mode)
 		return "UNKNOWN_PRESENT_MODE";
 	}
 }
-std::string to_string(VkSurfaceTransformFlagBitsKHR transform_flag)
+std::string_view to_string(VkSurfaceTransformFlagBitsKHR transform_flag)
 {
 	switch (transform_flag)
 	{
@@ -340,7 +340,9 @@ std::string to_string(VkSurfaceTransformFlagBitsKHR transform_flag)
 
 std::string to_string(VkSurfaceFormatKHR surface_format)
 {
-	std::string surface_format_string = to_string(surface_format.format) + ", ";
+	const std::string_view formatName = to_string(surface_format.format);
+	std::string surface_format_string(formatName.data(), formatName.size());
+	surface_format_string += ", ";
 
 	switch (surface_format.colorSpace)
 	{
@@ -353,7 +355,7 @@ std::string to_string(VkSurfaceFormatKHR surface_format)
 	return surface_format_string;
 }
 
-std::string to_string(VkCompositeAlphaFlagBitsKHR composite_alpha)
+std::string_view to_string(VkCompositeAlphaFlagBitsKHR composite_alpha)
 {
 	switch (composite_alpha)
 	{
@@ -372,7 +374,7 @@ std::string to_string(VkCompositeAlphaFlagBitsKHR composite_alpha)
 	}
 }
 
-std::string to_string(VkImageUsageFlagBits image_usage)
+std::string_view to_string(VkImageUsageFlagBits image_usage)
 {
 	switch (image_usage)
 	{

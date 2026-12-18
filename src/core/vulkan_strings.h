@@ -18,17 +18,71 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include <volk.h>
+
+#include <spdlog/fmt/fmt.h>
 
 namespace vulkr
 {
 
-std::string to_string(VkFormat format);
-std::string to_string(VkPresentModeKHR present_mode);
-std::string to_string(VkSurfaceTransformFlagBitsKHR transform_flag);
+std::string_view to_string(VkFormat format);
+std::string_view to_string(VkPresentModeKHR present_mode);
+std::string_view to_string(VkSurfaceTransformFlagBitsKHR transform_flag);
 std::string to_string(VkSurfaceFormatKHR surface_format);
-std::string to_string(VkCompositeAlphaFlagBitsKHR composite_alpha);
-std::string to_string(VkImageUsageFlagBits image_usage);
+std::string_view to_string(VkCompositeAlphaFlagBitsKHR composite_alpha);
+std::string_view to_string(VkImageUsageFlagBits image_usage);
 
 } // namespace vulkr
+
+namespace fmt
+{
+
+template <typename T>
+struct vulkan_enum_formatter : formatter<std::string_view>
+{
+	template <typename FormatContext>
+	auto format(T value, FormatContext &ctx) const
+	{
+		return formatter<std::string_view>::format(vulkr::to_string(value), ctx);
+	}
+};
+
+template <>
+struct formatter<::VkFormat> : vulkan_enum_formatter<::VkFormat>
+{
+};
+
+template <>
+struct formatter<::VkPresentModeKHR> : vulkan_enum_formatter<::VkPresentModeKHR>
+{
+};
+
+template <>
+struct formatter<::VkSurfaceTransformFlagBitsKHR> : vulkan_enum_formatter<::VkSurfaceTransformFlagBitsKHR>
+{
+};
+
+template <>
+struct formatter<::VkCompositeAlphaFlagBitsKHR> : vulkan_enum_formatter<::VkCompositeAlphaFlagBitsKHR>
+{
+};
+
+template <>
+struct formatter<::VkImageUsageFlagBits> : vulkan_enum_formatter<::VkImageUsageFlagBits>
+{
+};
+
+template <>
+struct formatter<::VkSurfaceFormatKHR> : formatter<std::string_view>
+{
+	template <typename FormatContext>
+	auto format(const ::VkSurfaceFormatKHR &value, FormatContext &ctx) const
+	{
+		const std::string text = vulkr::to_string(value);
+		return formatter<std::string_view>::format(text, ctx);
+	}
+};
+
+} // namespace fmt
