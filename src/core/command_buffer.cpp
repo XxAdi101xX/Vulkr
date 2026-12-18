@@ -30,7 +30,7 @@
 #include "render_pass.h"
 #include "framebuffer.h"
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 namespace vulkr
 {

@@ -25,7 +25,7 @@
 #include "physical_device.h"
 
 #include "common/logger.h"
-#include "common/strings.h"
+#include "core/vulkan_strings.h"
 
 namespace vulkr
 {

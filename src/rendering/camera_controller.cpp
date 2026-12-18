@@ -25,7 +25,6 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
-#include "common/helpers.h"
 #include "common/logger.h"
 #include "camera_controller.h"
 
@@ -272,7 +271,7 @@ void CameraController::orbit(const MouseInputEvent &mouseInputEvent)
 	float rotationAngleY = static_cast<float>(lastMousePosition.y - mouseInputEvent.getPositionY()) * deltaAngleY;
 
 	// If the viewing direction is the same as the up direction, we will get rapid model flipping so we want to avoid that
-	if (glm::dot(camera->getViewDirection(), camera->getUp()) * sgn(rotationAngleY) > 0.99f)
+	if (glm::dot(camera->getViewDirection(), camera->getUp()) * glm::sign(rotationAngleY) > 0.99f)
 	{
 		rotationAngleY = 0.0f;
 	}

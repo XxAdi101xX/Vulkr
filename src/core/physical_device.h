@@ -24,7 +24,7 @@
 
 #include <vector>
 
-#include "common/vulkan_common.h"
+#include "core/vulkan_common.h"
 
 namespace vulkr
 {

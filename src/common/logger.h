@@ -17,13 +17,17 @@
 
 #pragma once
 
+#include "config.h"
+
 #include <cstdlib>
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
-#define LOGGER_FORMAT "[%^%l%$] %v"
-#define PROJECT_NAME "Vulkr"
+namespace vulkr
+{
+void initializeLogging();
+} // namespace vulkr
 
 #define LOGD(...) spdlog::debug(__VA_ARGS__);
 #define LOGI(...) spdlog::info(__VA_ARGS__);

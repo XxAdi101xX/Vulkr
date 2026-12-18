@@ -25,7 +25,7 @@
 #include "swapchain.h"
 #include "render_pass.h"
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 namespace vulkr
 {

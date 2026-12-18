@@ -25,21 +25,23 @@ cmake_minimum_required(VERSION 3.10)
 project(src)
 set(COMMON_FILES
     # Header Files
-    common/helpers.h
+    common/config.h
     common/logger.h
-    common/vulkan_common.h
+    common/numeric.h
     common/strings.h
     common/timer.h
-    common/debug_util.h
     # Source Files
-    common/vulkan_common.cpp
+    common/logger.cpp
     common/strings.cpp
     common/timer.cpp
-    common/debug_util.cpp
 )
 
 set(CORE_FILES
     # Header Files
+    core/debug_util.h
+    core/vulkan_common.h
+    core/vulkan_formats.h
+    core/vulkan_strings.h
     core/device.h
     core/instance.h
     core/physical_device.h
@@ -61,6 +63,10 @@ set(CORE_FILES
     core/fence_pool.h
     core/semaphore_pool.h
     # Source Files
+    core/debug_util.cpp
+    core/vulkan_common.cpp
+    core/vulkan_formats.cpp
+    core/vulkan_strings.cpp
     core/device.cpp
     core/instance.cpp
     core/physical_device.cpp

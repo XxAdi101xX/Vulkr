@@ -32,7 +32,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "common/logger.h"
-#include "common/helpers.h"
+#include "common/numeric.h"
 #include "platform/platform.h"
 
 #include "rendering/camera_controller.h"
@@ -45,6 +45,7 @@
 #include "core/descriptor_set_layout.h"
 #include "core/command_pool.h"
 #include "core/device.h"
+#include "core/vulkan_formats.h"
 #include "core/fence_pool.h"
 #include "core/image.h"
 #include "core/image_view.h"

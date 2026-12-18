@@ -50,14 +50,7 @@ void Platform::initialize(std::unique_ptr<Application> &&applicationToOwn)
 
 	this->application = std::move(applicationToOwn);
 
-#ifdef VULKR_DEBUG
-	spdlog::set_level(spdlog::level::debug);
-#else
-	spdlog::set_level(spdlog::level::info);
-#endif
-
-	spdlog::set_pattern(LOGGER_FORMAT);
-	spdlog::flush_on(spdlog::level::err);
+	initializeLogging();
 	LOGI("Logger initialized");
 
 	window = std::make_unique<Window>(*this, windowTitleBase(*this->application));

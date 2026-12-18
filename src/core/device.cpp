@@ -25,7 +25,7 @@
 #include "physical_device.h"
 #include "queue.h"
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>

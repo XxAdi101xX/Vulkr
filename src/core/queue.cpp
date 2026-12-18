@@ -23,7 +23,7 @@
 #include "queue.h"
 #include "device.h"
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 namespace vulkr
 {

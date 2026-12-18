@@ -29,7 +29,7 @@
 #include "rendering/pipeline_state.h"
 #include "rendering/shader_module.h"
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 namespace vulkr
 {

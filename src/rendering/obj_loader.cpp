@@ -24,7 +24,7 @@
 #include "obj_loader.h"
 #include "tiny_obj_loader.h"
 #include "common/logger.h"
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 #include <unordered_map>
 

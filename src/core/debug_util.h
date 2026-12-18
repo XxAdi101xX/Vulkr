@@ -22,7 +22,11 @@
 
 #pragma once
 
-#include "vulkan_common.h"
+#include "common/config.h"
+
+#include <string>
+
+#include <volk.h>
 
  /* Set the object name for a specified object type; used for easier debugging */
 void setDebugUtilsObjectName(VkDevice device, const uint64_t object, const std::string &name, VkObjectType t);
@@ -53,8 +57,5 @@ void setDebugUtilsObjectName(VkDevice device, VkAccelerationStructureKHR object,
 /* Set the debug utils begin label; must be associated with an end label */
 void debugUtilBeginLabel(VkCommandBuffer commandBuffer, const std::string &label);
 
-/* Set a debug until end label to match a begin label */
+/* Set the debug until end label to match a begin label */
 void debugUtilEndLabel(VkCommandBuffer commandBuffer);
-
-/* Insert a debug utils label */
-void debugUtiliInsertLabel(VkCommandBuffer commandBuffer, const std::string &label);

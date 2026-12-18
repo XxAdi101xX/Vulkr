@@ -23,7 +23,7 @@
 #include "window.h"
 #include "platform.h"
 #include "input_event.h"
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 #ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32

@@ -67,10 +67,3 @@ void debugUtilEndLabel(VkCommandBuffer commandBuffer)
 #endif
 }
 
-void debugUtilInsertLabel(VkCommandBuffer commandBuffer, const std::string &label)
-{
-#ifdef VULKR_DEBUG
-	VkDebugUtilsLabelEXT debugUtilsLabel{ VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, nullptr, label.c_str(), {1.0f, 1.0f, 1.0f, 1.0f} };
-	vkCmdInsertDebugUtilsLabelEXT(commandBuffer, &debugUtilsLabel);
-#endif
-}

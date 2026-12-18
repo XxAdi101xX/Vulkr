@@ -23,10 +23,10 @@
 #pragma once
 
  // Vulkan Common
-#include "common/vulkan_common.h"
+#include "core/vulkan_common.h"
 
 // Common files
-#include "common/helpers.h"
+#include "common/numeric.h"
 #include "common/timer.h"
 
 // Core Files

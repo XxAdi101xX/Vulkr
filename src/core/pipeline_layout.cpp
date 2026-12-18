@@ -20,7 +20,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#include "common/helpers.h"
+#include "common/numeric.h"
 #include "pipeline_layout.h"
 #include "device.h"
 

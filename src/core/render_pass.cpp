@@ -26,7 +26,7 @@
 #include "rendering/subpass.h"
 
 #include "common/logger.h"
-#include "common/helpers.h"
+#include "common/numeric.h"
 
 namespace vulkr
 {

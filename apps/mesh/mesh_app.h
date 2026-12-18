@@ -32,7 +32,7 @@
 #include <glm/glm.hpp>
 
 // Platform files
-#include "common/vulkan_common.h"
+#include "core/vulkan_common.h"
 #include "platform/application.h"
 
 #include "gltf_mesh.h"

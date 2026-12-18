@@ -23,7 +23,7 @@
 #pragma once
 
  // Vulkan Common
-#include "common/vulkan_common.h"
+#include "core/vulkan_common.h"
 
 // Core Files
 #include "core/instance.h"

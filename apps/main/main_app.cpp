@@ -27,8 +27,9 @@
 #include "ies_profile.h"
 #include "platform/platform.h"
 
-#include "common/debug_util.h"
+#include "core/debug_util.h"
 #include "core/pipeline_layout.h"
+#include "core/vulkan_formats.h"
 #include "rendering/shader_module.h"
 
 #include <algorithm>
