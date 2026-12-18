@@ -26,6 +26,71 @@
 namespace vulkr
 {
 
+ViewportState ViewportState::fromExtent(VkExtent2D extent)
+{
+	ViewportState state{};
+	state.viewports.push_back(VkViewport{
+		0.0f,
+		0.0f,
+		static_cast<float>(extent.width),
+		static_cast<float>(extent.height),
+		0.0f,
+		1.0f
+	});
+	state.scissors.push_back(VkRect2D{ { 0, 0 }, extent });
+	return state;
+}
+
+InputAssemblyState InputAssemblyState::triangleList()
+{
+	InputAssemblyState state{};
+	state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	state.primitiveRestartEnable = VK_FALSE;
+	return state;
+}
+
+RasterizationState RasterizationState::defaults(VkCullModeFlags cullMode)
+{
+	RasterizationState state{};
+	state.depthClampEnable = VK_FALSE;
+	state.rasterizerDiscardEnable = VK_FALSE;
+	state.polygonMode = VK_POLYGON_MODE_FILL;
+	state.cullMode = cullMode;
+	state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	state.lineWidth = 1.0f;
+	state.depthBiasEnable = VK_FALSE;
+	return state;
+}
+
+MultisampleState MultisampleState::disabled()
+{
+	MultisampleState state{};
+	state.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	state.sampleShadingEnable = VK_FALSE;
+	return state;
+}
+
+DepthStencilState DepthStencilState::defaults(bool depthTestEnabled)
+{
+	DepthStencilState state{};
+	state.depthTestEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
+	state.depthWriteEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
+	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
+	state.depthCompareOp = depthTestEnabled ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_ALWAYS;
+	state.depthBoundsTestEnable = VK_FALSE;
+	state.stencilTestEnable = VK_FALSE;
+	return state;
+}
+
+ColorBlendState ColorBlendState::forAttachments(uint32_t attachmentCount)
+{
+	ColorBlendState state{};
+	state.logicOpEnable = VK_FALSE;
+	state.logicOp = VK_LOGIC_OP_COPY;
+	state.attachments.resize(attachmentCount);
+	return state;
+}
+
 /* Parent class methods */
 PipelineState::PipelineState(std::unique_ptr<PipelineLayout> &&pipelineLayout) : pipelineLayout{ std::move(pipelineLayout) } {}
 

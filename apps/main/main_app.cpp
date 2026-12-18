@@ -29,7 +29,9 @@
 
 #include "core/debug_util.h"
 #include "core/pipeline_layout.h"
+#include "core/render_pass_builder.h"
 #include "core/vulkan_formats.h"
+#include "rendering/graphics_pipeline_builder.h"
 #include "rendering/shader_module.h"
 
 #include <algorithm>
@@ -102,91 +104,6 @@ VkImageSubresourceRange colorSubresourceRange()
 	range.baseArrayLayer = 0u;
 	range.layerCount = 1u;
 	return range;
-}
-
-vulkr::Attachment createColorAttachment(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout, VkAttachmentLoadOp loadOp)
-{
-	vulkr::Attachment attachment{};
-	attachment.format = format;
-	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	attachment.loadOp = loadOp;
-	attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachment.initialLayout = initialLayout;
-	attachment.finalLayout = finalLayout;
-	return attachment;
-}
-
-vulkr::Attachment createDepthAttachment(VkFormat format, VkImageLayout initialLayout, VkImageLayout finalLayout)
-{
-	vulkr::Attachment attachment{};
-	attachment.format = format;
-	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachment.initialLayout = initialLayout;
-	attachment.finalLayout = finalLayout;
-	return attachment;
-}
-
-VkAttachmentReference2 attachmentReference(uint32_t attachment, VkImageLayout layout)
-{
-	VkAttachmentReference2 reference{ VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
-	reference.pNext = nullptr;
-	reference.attachment = attachment;
-	reference.layout = layout;
-	reference.aspectMask = 0u;
-	return reference;
-}
-
-void addAttachment(std::vector<vulkr::Attachment> &attachments, std::vector<VkAttachmentReference2> &references, const vulkr::Attachment &attachment, VkImageLayout layout)
-{
-	references.push_back(attachmentReference(static_cast<uint32_t>(attachments.size()), layout));
-	attachments.push_back(attachment);
-}
-
-/* Builds the pair of external subpass dependencies every render pass in this app uses: the first one
- * describes what the incoming work produced, the last one publishes the attachment writes. The barrier
- * structs must outlive the render pass creation call, so the caller owns them. */
-std::vector<VkSubpassDependency2> makeSubpassDependencies(
-	VkMemoryBarrier2 &firstBarrier,
-	VkMemoryBarrier2 &lastBarrier,
-	VkPipelineStageFlags2 firstSrcStageMask,
-	VkAccessFlags2 firstSrcAccessMask,
-	VkPipelineStageFlags2 firstDstStageMask,
-	VkAccessFlags2 firstDstAccessMask)
-{
-	firstBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-	firstBarrier.pNext = nullptr;
-	firstBarrier.srcStageMask = firstSrcStageMask;
-	firstBarrier.srcAccessMask = firstSrcAccessMask;
-	firstBarrier.dstStageMask = firstDstStageMask;
-	firstBarrier.dstAccessMask = firstDstAccessMask;
-
-	lastBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-	lastBarrier.pNext = nullptr;
-	lastBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-	lastBarrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-	lastBarrier.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-	lastBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
-
-	std::vector<VkSubpassDependency2> dependencies(2);
-	dependencies[0].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[0].pNext = &firstBarrier;
-	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[0].dstSubpass = 0u;
-	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	dependencies[1].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
-	dependencies[1].pNext = &lastBarrier;
-	dependencies[1].srcSubpass = 0u;
-	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-	return dependencies;
 }
 
 VkAccelerationStructureGeometryKHR tlasInstanceGeometry(VkDeviceAddress instanceAddress)
@@ -352,104 +269,6 @@ VertexInputState createGltfVertexInputState()
 		{ 6u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GltfVertex, color) },
 	};
 	return state;
-}
-
-ViewportState createViewportState(VkExtent2D extent)
-{
-	ViewportState state{};
-
-	VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
-	state.viewports.push_back(viewport);
-
-	VkRect2D scissor{};
-	scissor.offset = { 0, 0 };
-	scissor.extent = extent;
-	state.scissors.push_back(scissor);
-
-	return state;
-}
-
-InputAssemblyState createInputAssemblyState()
-{
-	InputAssemblyState state{};
-	state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-	state.primitiveRestartEnable = VK_FALSE;
-	return state;
-}
-
-RasterizationState createRasterizationState(VkCullModeFlags cullMode)
-{
-	RasterizationState state{};
-	state.depthClampEnable = VK_FALSE;
-	state.rasterizerDiscardEnable = VK_FALSE;
-	state.polygonMode = VK_POLYGON_MODE_FILL;
-	state.cullMode = cullMode;
-	state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	state.lineWidth = 1.0f;
-	state.depthBiasEnable = VK_FALSE;
-	return state;
-}
-
-MultisampleState createMultisampleState()
-{
-	MultisampleState state{};
-	state.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	state.sampleShadingEnable = VK_FALSE;
-	return state;
-}
-
-DepthStencilState createDepthStencilState(bool depthTestEnabled)
-{
-	DepthStencilState state{};
-	state.depthTestEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
-	state.depthWriteEnable = depthTestEnabled ? VK_TRUE : VK_FALSE;
-	// TODO: change this to VK_COMPARE_OP_GREATER: https://developer.nvidia.com/content/depth-precision-visualized , will need to also change the depthStencil clearValue to 0.0f instead of 1.0f
-	state.depthCompareOp = depthTestEnabled ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_ALWAYS;
-	state.depthBoundsTestEnable = VK_FALSE;
-	state.stencilTestEnable = VK_FALSE;
-	return state;
-}
-
-ColorBlendState createColorBlendState(uint32_t attachmentCount)
-{
-	ColorBlendState state{};
-	state.logicOpEnable = VK_FALSE;
-	state.logicOp = VK_LOGIC_OP_COPY;
-	state.attachments.resize(attachmentCount);
-	state.blendConstants[0] = 0.0f;
-	state.blendConstants[1] = 0.0f;
-	state.blendConstants[2] = 0.0f;
-	state.blendConstants[3] = 0.0f;
-	return state;
-}
-
-PipelineData createGraphicsPipeline(
-	Device &device,
-	RenderPass &renderPass,
-	const std::vector<ShaderModule> &shaderModules,
-	const std::vector<VkDescriptorSetLayout> &descriptorSetLayouts,
-	const std::vector<VkPushConstantRange> &pushConstantRanges,
-	VertexInputState vertexInputState,
-	ViewportState viewportState,
-	RasterizationState rasterizationState,
-	DepthStencilState depthStencilState,
-	ColorBlendState colorBlendState)
-{
-	std::unique_ptr<GraphicsPipelineState> pipelineState = std::make_unique<GraphicsPipelineState>(
-		std::make_unique<PipelineLayout>(device, shaderModules, descriptorSetLayouts, pushConstantRanges),
-		renderPass,
-		std::move(vertexInputState),
-		createInputAssemblyState(),
-		std::move(viewportState),
-		rasterizationState,
-		createMultisampleState(),
-		depthStencilState,
-		colorBlendState,
-		std::vector<VkDynamicState>{}
-	);
-	std::unique_ptr<GraphicsPipeline> pipeline = std::make_unique<GraphicsPipeline>(device, *pipelineState, nullptr);
-
-	return PipelineData{ std::move(pipeline), std::move(pipelineState) };
 }
 
 const glz::generic *sceneJsonGet(const glz::generic &object, std::string_view key)
@@ -1491,12 +1310,6 @@ void MainApp::recreateSwapchain()
 void MainApp::RenderPassData::reset()
 {
 	renderPass.reset();
-	subpasses.clear();
-	inputAttachments.clear();
-	colorAttachments.clear();
-	resolveAttachments.clear();
-	depthStencilAttachments.clear();
-	preserveAttachments.clear();
 }
 
 void MainApp::handleInputEvents(const InputEvent &inputEvent)
@@ -2850,32 +2663,22 @@ void MainApp::setupCamera()
 
 void MainApp::createMainRenderPass()
 {
-	std::vector<Attachment> attachments;
+	RenderPassBuilder builder;
 	// The post processing pass samples the output image, so it has to stay in the general layout for both the
 	// rasterization and raytracing paths instead of the optimal color attachment layout.
-	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mainRenderPass.colorAttachments, createColorAttachment(velocityImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mainRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	const uint32_t color0 = builder.addColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t color1 = builder.addColorAttachment(velocityImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t depth = builder.addDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	builder.addSubpass({ color0, color1 }, { depth });
 
-	mainRenderPass.subpasses.emplace_back(
-		mainRenderPass.inputAttachments,
-		mainRenderPass.colorAttachments,
-		mainRenderPass.resolveAttachments,
-		mainRenderPass.depthStencilAttachments,
-		mainRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
-
-	VkMemoryBarrier2 firstBarrier{};
-	VkMemoryBarrier2 lastBarrier{};
 	// The pass clears every attachment, so there is nothing from the incoming work to flush
-	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+	builder.setExternalSubpassDependencies(
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_NONE,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-	mainRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, mainRenderPass.subpasses, dependencies);
+	mainRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), mainRenderPass.renderPass->getHandle(), "mainRenderPass");
 }
 
@@ -2884,32 +2687,22 @@ void MainApp::createPostRenderPass()
 	// The TAA resolve pass draws a fullscreen triangle into the post process image. It has no depth or vertex
 	// input, and every pixel is written (the resolve either blends in the history or copies the scene color
 	// through), so the previous contents of the attachment do not need to be loaded.
-	std::vector<Attachment> attachments;
-	addAttachment(attachments, postRenderPass.colorAttachments, createColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	RenderPassBuilder builder;
+	const uint32_t color = builder.addColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+	builder.addSubpass({ color });
 
-	postRenderPass.subpasses.emplace_back(
-		postRenderPass.inputAttachments,
-		postRenderPass.colorAttachments,
-		postRenderPass.resolveAttachments,
-		postRenderPass.depthStencilAttachments,
-		postRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
-
-	VkMemoryBarrier2 firstBarrier{};
-	VkMemoryBarrier2 lastBarrier{};
 	// The previous frame's history snapshot read this attachment, so that read has to complete before the pass
 	// starts writing it again; the fragment shader's own reads of the history/velocity/scene color images are
 	// ordered by the semaphore and the explicit barrier in the command buffer.
 	// These masks match the UI pass exactly: the two render passes share one framebuffer, and a framebuffer is
 	// only compatible with render passes whose subpass dependencies agree on their stage and access masks.
-	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+	builder.setExternalSubpassDependencies(
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-	postRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, postRenderPass.subpasses, dependencies);
+	postRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), postRenderPass.renderPass->getHandle(), "postProcessRenderPass");
 }
 
@@ -2917,92 +2710,62 @@ void MainApp::createPostProcessUiRenderPass()
 {
 	// ImGui is composited on top of the resolved image in a separate pass so that the TAA history (which is
 	// copied before this pass runs) never contains UI pixels.
-	std::vector<Attachment> attachments;
-	addAttachment(attachments, postProcessUiRenderPass.colorAttachments, createColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_LOAD), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	RenderPassBuilder builder;
+	const uint32_t color = builder.addColorAttachment(swapchain->getProperties().surfaceFormat.format, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_LOAD);
+	builder.addSubpass({ color });
 
-	postProcessUiRenderPass.subpasses.emplace_back(
-		postProcessUiRenderPass.inputAttachments,
-		postProcessUiRenderPass.colorAttachments,
-		postProcessUiRenderPass.resolveAttachments,
-		postProcessUiRenderPass.depthStencilAttachments,
-		postProcessUiRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
-
-	VkMemoryBarrier2 firstBarrier{};
-	VkMemoryBarrier2 lastBarrier{};
 	// The resolve pass wrote the attachment and the history copy read it; both have to be ordered before this
 	// pass loads the resolved image and blends the UI over it
-	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+	builder.setExternalSubpassDependencies(
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-	postProcessUiRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, postProcessUiRenderPass.subpasses, dependencies);
+	postProcessUiRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), postProcessUiRenderPass.renderPass->getHandle(), "postProcessUiRenderPass");
 }
 
 void MainApp::createMrtGeometryBufferRenderPass()
 {
-	std::vector<Attachment> attachments;
+	RenderPassBuilder builder;
 	// All G-buffer targets are cleared, written by the geometry pass and then sampled by the deferred shading pass
 	const VkImageLayout initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	const VkImageLayout finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(positionImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(normalImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(uv1ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(color0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.colorAttachments, createColorAttachment(materialIndexImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, mrtGeometryBufferRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	const uint32_t position = builder.addColorAttachment(positionImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t normal = builder.addColorAttachment(normalImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t uv0 = builder.addColorAttachment(uv0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t uv1 = builder.addColorAttachment(uv1ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t color0 = builder.addColorAttachment(color0ImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t materialIndex = builder.addColorAttachment(materialIndexImageViews[0]->getFormat(), initialLayout, finalLayout, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t depth = builder.addDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	builder.addSubpass({ position, normal, uv0, uv1, color0, materialIndex }, { depth });
 
-	mrtGeometryBufferRenderPass.subpasses.emplace_back(
-		mrtGeometryBufferRenderPass.inputAttachments,
-		mrtGeometryBufferRenderPass.colorAttachments,
-		mrtGeometryBufferRenderPass.resolveAttachments,
-		mrtGeometryBufferRenderPass.depthStencilAttachments,
-		mrtGeometryBufferRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
-
-	VkMemoryBarrier2 firstBarrier{};
-	VkMemoryBarrier2 lastBarrier{};
-	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+	builder.setExternalSubpassDependencies(
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_NONE, // We don't have anything that we need to flush
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-	mrtGeometryBufferRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, mrtGeometryBufferRenderPass.subpasses, dependencies);
+	mrtGeometryBufferRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), mrtGeometryBufferRenderPass.renderPass->getHandle(), "mrtGeometryBufferRenderPass");
 }
 
 void MainApp::createDeferredShadingRenderPass()
 {
-	std::vector<Attachment> attachments;
-	addAttachment(attachments, deferredShadingRenderPass.colorAttachments, createColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	addAttachment(attachments, deferredShadingRenderPass.depthStencilAttachments, createDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	RenderPassBuilder builder;
+	const uint32_t color = builder.addColorAttachment(outputImageViews[0]->getFormat(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR);
+	const uint32_t depth = builder.addDepthAttachment(getSupportedDepthFormat(device->getPhysicalDevice().getHandle()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+	builder.addSubpass({ color }, { depth });
 
-	deferredShadingRenderPass.subpasses.emplace_back(
-		deferredShadingRenderPass.inputAttachments,
-		deferredShadingRenderPass.colorAttachments,
-		deferredShadingRenderPass.resolveAttachments,
-		deferredShadingRenderPass.depthStencilAttachments,
-		deferredShadingRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
-
-	VkMemoryBarrier2 firstBarrier{};
-	VkMemoryBarrier2 lastBarrier{};
 	// The clear on depth counts as a write operation, so the first dependency also covers the depth read/write masks
-	const std::vector<VkSubpassDependency2> dependencies = makeSubpassDependencies(firstBarrier, lastBarrier,
+	builder.setExternalSubpassDependencies(
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_NONE,
 		VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
 		VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-	deferredShadingRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, deferredShadingRenderPass.subpasses, dependencies);
+	deferredShadingRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), deferredShadingRenderPass.renderPass->getHandle(), "deferredShadingRenderPass");
 }
 
@@ -3010,27 +2773,14 @@ void MainApp::createShadowRenderPass()
 {
 	const VkFormat depthFormat = getSupportedDepthFormat(device->getPhysicalDevice().getHandle());
 
-	Attachment depthAttachment{};
-	depthAttachment.format = depthFormat;
-	depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-	depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // The maps are sampled after the pass
-	depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-	depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	depthAttachment.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	depthAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-	std::vector<Attachment> attachments;
-	addAttachment(attachments, shadowRenderPass.depthStencilAttachments, depthAttachment, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-
-	shadowRenderPass.subpasses.emplace_back(
-		shadowRenderPass.inputAttachments,
-		shadowRenderPass.colorAttachments,
-		shadowRenderPass.resolveAttachments,
-		shadowRenderPass.depthStencilAttachments,
-		shadowRenderPass.preserveAttachments,
-		VK_PIPELINE_BIND_POINT_GRAPHICS
-	);
+	RenderPassBuilder builder;
+	// The maps are sampled after the pass, so the depth content must be stored.
+	const uint32_t depth = builder.addDepthAttachment(
+		depthFormat,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		VK_ATTACHMENT_STORE_OP_STORE);
+	builder.addSubpass({}, { depth });
 
 	VkSubpassDependency2 incomingDependency{ VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2 };
 	incomingDependency.srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -3040,6 +2790,7 @@ void MainApp::createShadowRenderPass()
 	incomingDependency.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 	incomingDependency.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	incomingDependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	builder.addSubpassDependency(incomingDependency);
 
 	VkSubpassDependency2 outgoingDependency{ VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2 };
 	outgoingDependency.srcSubpass = 0u;
@@ -3049,9 +2800,9 @@ void MainApp::createShadowRenderPass()
 	outgoingDependency.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 	outgoingDependency.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
 	outgoingDependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	builder.addSubpassDependency(outgoingDependency);
 
-	const std::vector<VkSubpassDependency2> dependencies{ incomingDependency, outgoingDependency };
-	shadowRenderPass.renderPass = std::make_unique<RenderPass>(*device, attachments, shadowRenderPass.subpasses, dependencies);
+	shadowRenderPass.renderPass = builder.build(*device);
 	setDebugUtilsObjectName(device->getHandle(), shadowRenderPass.renderPass->getHandle(), "shadowRenderPass");
 }
 
@@ -3524,17 +3275,17 @@ void MainApp::createMainRasterizationPipeline()
 		{ VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(TaaPushConstants), sizeof(RasterizationPushConstants) }
 	};
 
-	pipelines.offscreen = createGraphicsPipeline(
-		*device,
-		*mainRenderPass.renderPass,
-		shaderModules,
-		descriptorSetLayouts,
-		pushConstantRanges,
-		createObjVertexInputState(true),
-		createViewportState(swapchain->getProperties().imageExtent),
-		createRasterizationState(VK_CULL_MODE_BACK_BIT),
-		createDepthStencilState(true),
-		createColorBlendState(2u));
+	GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *mainRenderPass.renderPass)
+		.shaders(shaderModules)
+		.descriptorSetLayouts(descriptorSetLayouts)
+		.pushConstantRanges(pushConstantRanges)
+		.vertexInput(createObjVertexInputState(true))
+		.viewport(swapchain->getProperties().imageExtent)
+		.rasterization(VK_CULL_MODE_BACK_BIT)
+		.depthTest(true)
+		.colorBlend(2u)
+		.build();
+	pipelines.offscreen = PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 }
 
 void MainApp::createPbrRasterizationPipeline()
@@ -3582,17 +3333,17 @@ void MainApp::createPbrRasterizationPipeline()
 			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GltfPushConstants) }
 		};
 
-		return createGraphicsPipeline(
-			*device,
-			*mainRenderPass.renderPass,
-			shaderModules,
-			descriptorSetLayouts,
-			pushConstantRanges,
-			createGltfVertexInputState(),
-			createViewportState(swapchain->getProperties().imageExtent),
-			createRasterizationState(cullMode),
-			createDepthStencilState(true),
-			createColorBlendState(2u));
+		GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *mainRenderPass.renderPass)
+			.shaders(shaderModules)
+			.descriptorSetLayouts(descriptorSetLayouts)
+			.pushConstantRanges(pushConstantRanges)
+			.vertexInput(createGltfVertexInputState())
+			.viewport(swapchain->getProperties().imageExtent)
+			.rasterization(cullMode)
+			.depthTest(true)
+			.colorBlend(2u)
+			.build();
+		return PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 	};
 
 	pipelines.pbr = createPbrPipeline(VK_CULL_MODE_BACK_BIT);
@@ -3632,17 +3383,17 @@ void MainApp::createMrtGeometryBufferPipeline()
 			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferPushConstants) }
 		};
 
-		return createGraphicsPipeline(
-			*device,
-			*mrtGeometryBufferRenderPass.renderPass,
-			shaderModules,
-			descriptorSetLayouts,
-			pushConstantRanges,
-			createGltfVertexInputState(),
-			createViewportState(swapchain->getProperties().imageExtent),
-			createRasterizationState(cullMode),
-			createDepthStencilState(true),
-			createColorBlendState(6u));
+		GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *mrtGeometryBufferRenderPass.renderPass)
+			.shaders(shaderModules)
+			.descriptorSetLayouts(descriptorSetLayouts)
+			.pushConstantRanges(pushConstantRanges)
+			.vertexInput(createGltfVertexInputState())
+			.viewport(swapchain->getProperties().imageExtent)
+			.rasterization(cullMode)
+			.depthTest(true)
+			.colorBlend(6u)
+			.build();
+		return PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 	};
 
 	pipelines.mrtGeometryBuffer = createMrtGeometryBufferPipeline("deferred_rendering/mrtGeometryBuffer.frag.spv", false, VK_CULL_MODE_BACK_BIT);
@@ -3670,17 +3421,17 @@ void MainApp::createMrtGeometryBufferPipeline()
 		{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MrtGeometryBufferObjPushConstants) }
 	};
 
-	pipelines.mrtGeometryBufferObj = createGraphicsPipeline(
-		*device,
-		*mrtGeometryBufferRenderPass.renderPass,
-		objShaderModules,
-		objDescriptorSetLayouts,
-		objPushConstantRanges,
-		createObjVertexInputState(false),
-		createViewportState(swapchain->getProperties().imageExtent),
-		createRasterizationState(VK_CULL_MODE_BACK_BIT),
-		createDepthStencilState(true),
-		createColorBlendState(6u));
+	GraphicsPipelineBuilder::Result objResult = GraphicsPipelineBuilder(*device, *mrtGeometryBufferRenderPass.renderPass)
+		.shaders(objShaderModules)
+		.descriptorSetLayouts(objDescriptorSetLayouts)
+		.pushConstantRanges(objPushConstantRanges)
+		.vertexInput(createObjVertexInputState(false))
+		.viewport(swapchain->getProperties().imageExtent)
+		.rasterization(VK_CULL_MODE_BACK_BIT)
+		.depthTest(true)
+		.colorBlend(6u)
+		.build();
+	pipelines.mrtGeometryBufferObj = PipelineData{ std::move(objResult.pipeline), std::move(objResult.pipelineState) };
 }
 void MainApp::createDeferredShadingPipeline()
 {
@@ -3726,17 +3477,17 @@ void MainApp::createDeferredShadingPipeline()
 		{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DeferredShadingPushConstants) }
 	};
 
-	pipelines.deferredShading = createGraphicsPipeline(
-		*device,
-		*deferredShadingRenderPass.renderPass,
-		shaderModules,
-		descriptorSetLayouts,
-		pushConstantRanges,
-		VertexInputState{},
-		createViewportState(swapchain->getProperties().imageExtent),
-		createRasterizationState(VK_CULL_MODE_FRONT_BIT),
-		createDepthStencilState(true),
-		createColorBlendState(1u));
+	GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *deferredShadingRenderPass.renderPass)
+		.shaders(shaderModules)
+		.descriptorSetLayouts(descriptorSetLayouts)
+		.pushConstantRanges(pushConstantRanges)
+		.vertexInput(VertexInputState{})
+		.viewport(swapchain->getProperties().imageExtent)
+		.rasterization(VK_CULL_MODE_FRONT_BIT)
+		.depthTest(true)
+		.colorBlend(1u)
+		.build();
+	pipelines.deferredShading = PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 }
 void MainApp::createPostProcessingPipeline()
 {
@@ -3759,19 +3510,17 @@ void MainApp::createPostProcessingPipeline()
 
 	// The post process render pass does not have a depth attachment, and the resolve shader computes the blend
 	// between the current frame and the history itself.
-	RasterizationState rasterizationState = createRasterizationState(VK_CULL_MODE_NONE); // The winding of the fullscreen triangle is irrelevant
-
-	pipelines.postProcess = createGraphicsPipeline(
-		*device,
-		*postRenderPass.renderPass,
-		shaderModules,
-		descriptorSetLayouts,
-		pushConstantRanges,
-		VertexInputState{},
-		createViewportState(swapchain->getProperties().imageExtent),
-		rasterizationState,
-		createDepthStencilState(false),
-		createColorBlendState(1u));
+	GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *postRenderPass.renderPass)
+		.shaders(shaderModules)
+		.descriptorSetLayouts(descriptorSetLayouts)
+		.pushConstantRanges(pushConstantRanges)
+		.vertexInput(VertexInputState{})
+		.viewport(swapchain->getProperties().imageExtent)
+		.rasterization(VK_CULL_MODE_NONE) // The winding of the fullscreen triangle is irrelevant
+		.depthTest(false)
+		.colorBlend(1u)
+		.build();
+	pipelines.postProcess = PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 }
 
 void MainApp::createShadowPipelines()
@@ -3817,25 +3566,25 @@ void MainApp::createShadowPipelines()
 			{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ShadowPushConstants) }
 		};
 
-		RasterizationState rasterizationState = createRasterizationState(VK_CULL_MODE_NONE);
+		RasterizationState rasterizationState = RasterizationState::defaults(VK_CULL_MODE_NONE);
 		rasterizationState.depthBiasEnable = VK_TRUE;
 		rasterizationState.depthBiasConstantFactor = 1.25f;
 		rasterizationState.depthBiasSlopeFactor = 1.75f;
 
-		DepthStencilState depthStencilState = createDepthStencilState(true);
+		DepthStencilState depthStencilState = DepthStencilState::defaults(true);
 		depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
 
-		return createGraphicsPipeline(
-			*device,
-			*shadowRenderPass.renderPass,
-			shaderModules,
-			descriptorSetLayouts,
-			pushConstantRanges,
-			gltf ? createGltfVertexInputState() : createObjShadowVertexInputState(),
-			createViewportState(extent),
-			rasterizationState,
-			depthStencilState,
-			createColorBlendState(0u));
+		GraphicsPipelineBuilder::Result result = GraphicsPipelineBuilder(*device, *shadowRenderPass.renderPass)
+			.shaders(shaderModules)
+			.descriptorSetLayouts(descriptorSetLayouts)
+			.pushConstantRanges(pushConstantRanges)
+			.vertexInput(gltf ? createGltfVertexInputState() : createObjShadowVertexInputState())
+			.viewport(extent)
+			.rasterization(rasterizationState)
+			.depthStencil(depthStencilState)
+			.colorBlend(0u)
+			.build();
+		return PipelineData{ std::move(result.pipeline), std::move(result.pipelineState) };
 	};
 
 	const VkExtent2D csmExtent{ shadowCascadeSize, shadowCascadeSize };

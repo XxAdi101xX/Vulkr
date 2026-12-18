@@ -46,6 +46,8 @@ struct InputAssemblyState
 {
 	VkPrimitiveTopology topology{ VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
 	VkBool32 primitiveRestartEnable{ VK_FALSE };
+
+	static InputAssemblyState triangleList();
 };
 
 /* Describes the region of the framebuffer that the output will be rendered to. Having more than one viewport or scissors requires a feature flag to be enabled */
@@ -53,6 +55,8 @@ struct ViewportState
 {
 	std::vector<VkViewport> viewports;
 	std::vector<VkRect2D> scissors;
+
+	static ViewportState fromExtent(VkExtent2D extent);
 };
 
 /**
@@ -71,6 +75,8 @@ struct RasterizationState
 	float depthBiasConstantFactor{ 0.0f }; /* required if depthBiasEnable is true */
 	float depthBiasClamp{ 0.0f }; /* required if depthBiasEnable is true */
 	float depthBiasSlopeFactor{ 0.0f }; /* required if depthBiasEnable is true */
+
+	static RasterizationState defaults(VkCullModeFlags cullMode);
 };
 
 /* Describes all multisampling information; is usually used to perform anti-aliasing */
@@ -82,6 +88,8 @@ struct MultisampleState
 	VkSampleMask *sampleMask{ nullptr };
 	VkBool32 alphaToCoverageEnable{ VK_FALSE };
 	VkBool32 alphaToOneEnable{ VK_FALSE };
+
+	static MultisampleState disabled();
 };
 
 /* Used in the DepthStencilState */
@@ -106,6 +114,8 @@ struct DepthStencilState
 	StencilOpState back{}; // optional if stencilTestEnabled is false
 	float minDepthBounds{ 0.0f };
 	float maxDepthBounds{ 1.0f };
+
+	static DepthStencilState defaults(bool depthTestEnabled);
 };
 
 /*
@@ -131,6 +141,8 @@ struct ColorBlendState
 	VkLogicOp logicOp{ VK_LOGIC_OP_CLEAR };
 	std::vector<ColorBlendAttachmentState> attachments;
 	float blendConstants[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+	static ColorBlendState forAttachments(uint32_t attachmentCount);
 };
 
 class PipelineState

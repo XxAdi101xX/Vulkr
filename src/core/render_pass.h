@@ -43,6 +43,18 @@ struct Attachment
 	VkImageLayout finalLayout{ VK_IMAGE_LAYOUT_UNDEFINED };
 
 	Attachment() = default;
+
+	static Attachment color(
+		VkFormat format,
+		VkImageLayout initialLayout,
+		VkImageLayout finalLayout,
+		VkAttachmentLoadOp loadOp = VK_ATTACHMENT_LOAD_OP_LOAD);
+
+	static Attachment depth(
+		VkFormat format,
+		VkImageLayout initialLayout,
+		VkImageLayout finalLayout,
+		VkAttachmentStoreOp storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE);
 };
 
 class RenderPass
@@ -65,8 +77,8 @@ public:
 private:
 	VkRenderPass handle{ VK_NULL_HANDLE };
 	Device &device;
-	const std::vector<Attachment> &attachments;
-	const std::vector<Subpass> &subpasses;
+	std::vector<Attachment> attachments;
+	std::vector<Subpass> subpasses;
 };
 
 } // namespace vulkr

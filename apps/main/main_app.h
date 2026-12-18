@@ -39,7 +39,6 @@
 #include "core/descriptor_pool.h"
 #include "core/descriptor_set.h"
 #include "rendering/camera_controller.h"
-#include "rendering/subpass.h"
 #include "rendering/pipeline_state.h"
 #include "core/pipeline.h"
 #include "core/framebuffer.h"
@@ -557,14 +556,8 @@ private:
 	struct RenderPassData
 	{
 		std::unique_ptr<RenderPass> renderPass{ nullptr };
-		std::vector<Subpass> subpasses;
-		std::vector<VkAttachmentReference2> inputAttachments;
-		std::vector<VkAttachmentReference2> colorAttachments;
-		std::vector<VkAttachmentReference2> resolveAttachments;
-		std::vector<VkAttachmentReference2> depthStencilAttachments;
-		std::vector<uint32_t> preserveAttachments;
 
-		/* Releases the render pass and clears the attachment references it was built from */
+		/* Releases the render pass built from the stored description */
 		void reset();
 	};
 

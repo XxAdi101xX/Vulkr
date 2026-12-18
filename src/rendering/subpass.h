@@ -31,34 +31,34 @@ class Subpass
 {
 public:
 	Subpass(
-		std::vector<VkAttachmentReference2> &inputAttachments,
-		std::vector<VkAttachmentReference2> &colorAttachments,
-		std::vector<VkAttachmentReference2> &resolveAttachments,
-		std::vector<VkAttachmentReference2> &depthStencilAttachments,
-		std::vector<uint32_t> &preserveAttachments,
+		std::vector<VkAttachmentReference2> inputAttachments,
+		std::vector<VkAttachmentReference2> colorAttachments,
+		std::vector<VkAttachmentReference2> resolveAttachments,
+		std::vector<VkAttachmentReference2> depthStencilAttachments,
+		std::vector<uint32_t> preserveAttachments,
 		VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
 		VkSubpassDescriptionFlags descriptionFlags = 0u
 	);
 	~Subpass() = default;
 	Subpass(Subpass &&) = default;
 
-	Subpass(const Subpass &) = delete;
-	Subpass &operator=(const Subpass &) = delete;
-	Subpass &operator=(Subpass &&) = delete;
+	Subpass(const Subpass &) = default;
+	Subpass &operator=(const Subpass &) = default;
+	Subpass &operator=(Subpass &&) = default;
 
-	std::vector<VkAttachmentReference2> &getInputAttachments() const;
-	std::vector<VkAttachmentReference2> &getColorAttachments() const;
-	std::vector<VkAttachmentReference2> &getResolveAttachments() const;
-	std::vector<VkAttachmentReference2> &getDepthStencilAttachments() const;
-	std::vector<uint32_t> &getPreserveAttachments() const;
+	const std::vector<VkAttachmentReference2> &getInputAttachments() const;
+	const std::vector<VkAttachmentReference2> &getColorAttachments() const;
+	const std::vector<VkAttachmentReference2> &getResolveAttachments() const;
+	const std::vector<VkAttachmentReference2> &getDepthStencilAttachments() const;
+	const std::vector<uint32_t> &getPreserveAttachments() const;
 	VkPipelineBindPoint getBindPoint() const;
 	VkSubpassDescriptionFlags getDescriptionFlags() const;
 private:
-	std::vector<VkAttachmentReference2> &inputAttachments;
-	std::vector<VkAttachmentReference2> &colorAttachments;
-	std::vector<VkAttachmentReference2> &resolveAttachments;
-	std::vector<VkAttachmentReference2> &depthStencilAttachments;
-	std::vector<uint32_t> &preserveAttachments;
+	std::vector<VkAttachmentReference2> inputAttachments;
+	std::vector<VkAttachmentReference2> colorAttachments;
+	std::vector<VkAttachmentReference2> resolveAttachments;
+	std::vector<VkAttachmentReference2> depthStencilAttachments;
+	std::vector<uint32_t> preserveAttachments;
 	VkPipelineBindPoint bindPoint;
 	VkSubpassDescriptionFlags descriptionFlags;
 };

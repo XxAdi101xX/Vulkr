@@ -26,44 +26,44 @@ namespace vulkr
 {
 
 Subpass::Subpass(
-	std::vector<VkAttachmentReference2> &inputAttachments,
-	std::vector<VkAttachmentReference2> &colorAttachments,
-	std::vector<VkAttachmentReference2> &resolveAttachments,
-	std::vector<VkAttachmentReference2> &depthStencilAttachments,
-	std::vector<uint32_t> &preserveAttachments,
+	std::vector<VkAttachmentReference2> inputAttachments,
+	std::vector<VkAttachmentReference2> colorAttachments,
+	std::vector<VkAttachmentReference2> resolveAttachments,
+	std::vector<VkAttachmentReference2> depthStencilAttachments,
+	std::vector<uint32_t> preserveAttachments,
 	VkPipelineBindPoint bindPoint,
 	VkSubpassDescriptionFlags descriptionFlags) :
-	inputAttachments{ inputAttachments },
-	colorAttachments{ colorAttachments },
-	resolveAttachments{ resolveAttachments },
-	depthStencilAttachments{ depthStencilAttachments },
-	preserveAttachments{ preserveAttachments },
+	inputAttachments{ std::move(inputAttachments) },
+	colorAttachments{ std::move(colorAttachments) },
+	resolveAttachments{ std::move(resolveAttachments) },
+	depthStencilAttachments{ std::move(depthStencilAttachments) },
+	preserveAttachments{ std::move(preserveAttachments) },
 	bindPoint{ bindPoint },
 	descriptionFlags{ descriptionFlags }
 {
 }
 
-std::vector<VkAttachmentReference2> &Subpass::getInputAttachments() const
+const std::vector<VkAttachmentReference2> &Subpass::getInputAttachments() const
 {
 	return inputAttachments;
 }
 
-std::vector<VkAttachmentReference2> &Subpass::getColorAttachments() const
+const std::vector<VkAttachmentReference2> &Subpass::getColorAttachments() const
 {
 	return colorAttachments;
 }
 
-std::vector<VkAttachmentReference2> &Subpass::getResolveAttachments() const
+const std::vector<VkAttachmentReference2> &Subpass::getResolveAttachments() const
 {
 	return resolveAttachments;
 }
 
-std::vector<VkAttachmentReference2> &Subpass::getDepthStencilAttachments() const
+const std::vector<VkAttachmentReference2> &Subpass::getDepthStencilAttachments() const
 {
 	return depthStencilAttachments;
 }
 
-std::vector<uint32_t> &Subpass::getPreserveAttachments() const
+const std::vector<uint32_t> &Subpass::getPreserveAttachments() const
 {
 	return preserveAttachments;
 }

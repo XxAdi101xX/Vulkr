@@ -39,6 +39,7 @@ set(COMMON_FILES
 set(CORE_FILES
     # Header Files
     core/debug_util.h
+    core/render_pass_builder.h
     core/vulkan_common.h
     core/vulkan_formats.h
     core/vulkan_strings.h
@@ -64,6 +65,7 @@ set(CORE_FILES
     core/semaphore_pool.h
     # Source Files
     core/debug_util.cpp
+    core/render_pass_builder.cpp
     core/vulkan_common.cpp
     core/vulkan_formats.cpp
     core/vulkan_strings.cpp
@@ -107,6 +109,7 @@ set(RENDERING_FILES
     rendering/subpass.h
     rendering/shader_module.h
     rendering/pipeline_state.h
+    rendering/graphics_pipeline_builder.h
     rendering/camera.h
     rendering/camera_controller.h
     rendering/gltf_loader.h
@@ -116,6 +119,7 @@ set(RENDERING_FILES
     rendering/subpass.cpp
     rendering/shader_module.cpp
     rendering/pipeline_state.cpp
+    rendering/graphics_pipeline_builder.cpp
     rendering/camera.cpp
     rendering/camera_controller.cpp
     rendering/gltf_loader.cpp
