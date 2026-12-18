@@ -42,6 +42,7 @@ set(CORE_FILES
     core/render_pass_builder.h
     core/vulkan_common.h
     core/vulkan_formats.h
+    core/vulkan_helpers.h
     core/vulkan_strings.h
     core/device.h
     core/instance.h
@@ -110,6 +111,8 @@ set(RENDERING_FILES
     rendering/shader_module.h
     rendering/pipeline_state.h
     rendering/graphics_pipeline_builder.h
+    rendering/frustum.h
+    rendering/ray_tracing_helpers.h
     rendering/camera.h
     rendering/camera_controller.h
     rendering/gltf_loader.h
@@ -120,6 +123,8 @@ set(RENDERING_FILES
     rendering/shader_module.cpp
     rendering/pipeline_state.cpp
     rendering/graphics_pipeline_builder.cpp
+    rendering/frustum.cpp
+    rendering/ray_tracing_helpers.cpp
     rendering/camera.cpp
     rendering/camera_controller.cpp
     rendering/gltf_loader.cpp

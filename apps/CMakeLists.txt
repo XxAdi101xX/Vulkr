@@ -23,7 +23,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 add_executable(vulkr_main)
-target_sources(vulkr_main PRIVATE main/main_app.cpp main/main_app.h main/ies_profile.cpp main/ies_profile.h)
+target_sources(vulkr_main PRIVATE main/main_app.cpp main/main_app.h main/ies_profile.cpp main/ies_profile.h main/vertex_layout.cpp main/vertex_layout.h)
 target_link_libraries(vulkr_main PRIVATE src glaze)
 #target_compile_features(vulkr_main PRIVATE cxx_std_26)
 #set_target_properties(vulkr_main PROPERTIES CXX_EXTENSIONS OFF)

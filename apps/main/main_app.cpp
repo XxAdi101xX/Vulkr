@@ -26,12 +26,17 @@
 #include "main_app.h"
 #include "ies_profile.h"
 #include "platform/platform.h"
+#include "vertex_layout.h"
 
+#include "common/strings.h"
 #include "core/debug_util.h"
 #include "core/pipeline_layout.h"
 #include "core/render_pass_builder.h"
 #include "core/vulkan_formats.h"
+#include "core/vulkan_helpers.h"
+#include "rendering/frustum.h"
 #include "rendering/graphics_pipeline_builder.h"
+#include "rendering/ray_tracing_helpers.h"
 #include "rendering/shader_module.h"
 
 #include <algorithm>
@@ -61,215 +66,14 @@ PFN_vkVoidFunction loadFunction(const char *function_name, void *user_data)
 	return vkGetInstanceProcAddr(g_instanceHandle, function_name);
 }
 
-VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, VkPipelineStageFlags2 stageMask)
-{
-	VkSemaphoreSubmitInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
-	info.pNext = nullptr;
-	info.semaphore = semaphore;
-	info.value = 0u; // ignored for binary semaphores
-	info.stageMask = stageMask;
-	info.deviceIndex = 0u;
-	return info;
-}
-
-VkCommandBufferSubmitInfo commandBufferSubmitInfo(VkCommandBuffer commandBuffer)
-{
-	VkCommandBufferSubmitInfo info{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
-	info.pNext = nullptr;
-	info.commandBuffer = commandBuffer;
-	info.deviceMask = 0u;
-	return info;
-}
-
-VkSubmitInfo2 submitInfo(const VkSemaphoreSubmitInfo &wait, const VkCommandBufferSubmitInfo &commandBuffer, const VkSemaphoreSubmitInfo &signal)
-{
-	VkSubmitInfo2 info{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
-	info.pNext = nullptr;
-	info.flags = 0u;
-	info.waitSemaphoreInfoCount = 1u;
-	info.pWaitSemaphoreInfos = &wait;
-	info.commandBufferInfoCount = 1u;
-	info.pCommandBufferInfos = &commandBuffer;
-	info.signalSemaphoreInfoCount = 1u;
-	info.pSignalSemaphoreInfos = &signal;
-	return info;
-}
-
-VkImageSubresourceRange colorSubresourceRange()
-{
-	VkImageSubresourceRange range{};
-	range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	range.baseMipLevel = 0u;
-	range.levelCount = 1u;
-	range.baseArrayLayer = 0u;
-	range.layerCount = 1u;
-	return range;
-}
-
-VkAccelerationStructureGeometryKHR tlasInstanceGeometry(VkDeviceAddress instanceAddress)
-{
-	VkAccelerationStructureGeometryInstancesDataKHR instances{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR };
-	instances.arrayOfPointers = VK_FALSE;
-	instances.data.deviceAddress = instanceAddress;
-
-	VkAccelerationStructureGeometryKHR geometry{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
-	geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-	geometry.geometry.instances = instances;
-	return geometry;
-}
 } // namespace
 
-// TODO move this into raytracing helpers file when it's created
-VkTransformMatrixKHR toTransformMatrixKHR(glm::mat4 matrix)
-{
-	glm::mat4 temp = glm::transpose(matrix);
-	VkTransformMatrixKHR outMatrix;
-	memcpy(&outMatrix, &temp, sizeof(VkTransformMatrixKHR));
-	return outMatrix;
-}
 
 namespace vulkr
 {
 
 namespace
 {
-std::string toLowerAscii(std::string value)
-{
-	for (char &character : value)
-	{
-		if (character >= 'A' && character <= 'Z')
-		{
-			character = static_cast<char>(character - 'A' + 'a');
-		}
-	}
-	return value;
-}
-
-VertexInputState createObjVertexInputState(bool includeColor)
-{
-	VertexInputState state{};
-
-	VkVertexInputBindingDescription binding{};
-	binding.binding = 0u;
-	binding.stride = sizeof(VertexObj);
-	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	state.bindingDescriptions.push_back(binding);
-
-	state.attributeDescriptions =
-	{
-		{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) },
-		{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, normal) },
-	};
-	if (includeColor)
-	{
-		state.attributeDescriptions.push_back({ 2u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, color) });
-	}
-	state.attributeDescriptions.push_back({ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(VertexObj, textureCoordinate) });
-	return state;
-}
-
-VertexInputState createObjShadowVertexInputState()
-{
-	VertexInputState state{};
-
-	VkVertexInputBindingDescription binding{};
-	binding.binding = 0u;
-	binding.stride = sizeof(VertexObj);
-	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	state.bindingDescriptions.push_back(binding);
-	state.attributeDescriptions.push_back({ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VertexObj, position) });
-	return state;
-}
-
-// Shared shadow-camera culling. The same six-plane test is used for both shadow representations:
-//   - CSM: viewProj is one cascade's orthographic light matrix, so the frustum is that cascade's light-space box.
-//   - Point cube maps: viewProj is one 90-degree perspective face matrix, so the frustum is that cube face's cone.
-// Culling therefore happens per cascade for directional lights and per cube face for point lights.
-using ShadowFrustum = std::array<glm::vec4, 6>;
-
-glm::vec4 normalizedPlane(const glm::vec4 &plane)
-{
-	const float length = glm::length(glm::vec3(plane));
-	return length > 0.0f ? plane / length : plane;
-}
-
-// Extracts the six clip planes from a Vulkan zero-to-one depth projection. Callers pass either a CSM
-// cascade's orthographic light matrix or a point-light cube face's perspective matrix.
-ShadowFrustum createShadowFrustum(const glm::mat4 &viewProj)
-{
-	const glm::mat4 rows = glm::transpose(viewProj);
-	const glm::vec4 row0 = rows[0];
-	const glm::vec4 row1 = rows[1];
-	const glm::vec4 row2 = rows[2];
-	const glm::vec4 row3 = rows[3];
-
-	return ShadowFrustum{
-		normalizedPlane(row3 + row0), // left
-		normalizedPlane(row3 - row0), // right
-		normalizedPlane(row3 + row1), // bottom
-		normalizedPlane(row3 - row1), // top
-		normalizedPlane(row2),        // near (z >= 0)
-		normalizedPlane(row3 - row2)  // far (z <= w)
-	};
-}
-
-// Conservative AABB-vs-shadow-frustum test shared by CSM cascades and point-light cube faces.
-bool boundsIntersectFrustum(const ShadowFrustum &frustum, const glm::vec3 &localMin, const glm::vec3 &localMax, const glm::mat4 &transform)
-{
-	glm::vec3 worldMin(std::numeric_limits<float>::max());
-	glm::vec3 worldMax(std::numeric_limits<float>::lowest());
-	for (uint32_t corner = 0u; corner < 8u; ++corner)
-	{
-		const glm::vec3 localCorner{
-			(corner & 1u) ? localMax.x : localMin.x,
-			(corner & 2u) ? localMax.y : localMin.y,
-			(corner & 4u) ? localMax.z : localMin.z
-		};
-		const glm::vec3 worldCorner = glm::vec3(transform * glm::vec4(localCorner, 1.0f));
-		worldMin = glm::min(worldMin, worldCorner);
-		worldMax = glm::max(worldMax, worldCorner);
-	}
-
-	for (const glm::vec4 &plane : frustum)
-	{
-		const glm::vec3 positiveVertex{
-			plane.x >= 0.0f ? worldMax.x : worldMin.x,
-			plane.y >= 0.0f ? worldMax.y : worldMin.y,
-			plane.z >= 0.0f ? worldMax.z : worldMin.z
-		};
-		if (glm::dot(glm::vec3(plane), positiveVertex) + plane.w < 0.0f)
-		{
-			return false;
-		}
-	}
-
-	return true;
-}
-
-VertexInputState createGltfVertexInputState()
-{
-	using GltfVertex = vulkr::gltf::SceneAsset::Vertex;
-
-	VertexInputState state{};
-
-	VkVertexInputBindingDescription binding{};
-	binding.binding = 0u;
-	binding.stride = sizeof(GltfVertex);
-	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-	state.bindingDescriptions.push_back(binding);
-
-	state.attributeDescriptions =
-	{
-		{ 0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GltfVertex, pos) },
-		{ 1u, 0u, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GltfVertex, normal) },
-		{ 2u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(GltfVertex, uv0) },
-		{ 3u, 0u, VK_FORMAT_R32G32_SFLOAT, offsetof(GltfVertex, uv1) },
-		{ 4u, 0u, VK_FORMAT_R32G32B32A32_UINT, offsetof(GltfVertex, joint0) },
-		{ 5u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GltfVertex, weight0) },
-		{ 6u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GltfVertex, color) },
-	};
-	return state;
-}
 
 const glz::generic *sceneJsonGet(const glz::generic &object, std::string_view key)
 {
@@ -1058,13 +862,13 @@ void MainApp::update()
 
 	// I have setup a subpass dependency to ensure that the render pass waits for the swapchain to finish reading from the image before accessing it
 	// hence I don't need to set the wait stages to VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT 
-	const VkSemaphoreSubmitInfo offscreenWait = semaphoreSubmitInfo(frameData.imageAvailableSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+	const VkSemaphoreSubmitInfo offscreenWait = makeSemaphoreSubmitInfo(frameData.imageAvailableSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
 	const VkSemaphore offscreenFinishedSemaphore = activeRenderingTechnique == RenderingTechnique::DEFERRED
 		? frameData.geometryBufferPopulationFinishedSemaphores[currentFrame]
 		: frameData.offscreenRenderingFinishedSemaphores[currentFrame];
-	const VkSemaphoreSubmitInfo offscreenSignal = semaphoreSubmitInfo(offscreenFinishedSemaphore, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkCommandBufferSubmitInfo offscreenCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][0]->getHandle());
-	const VkSubmitInfo2 offscreenPassSubmitInfo = submitInfo(offscreenWait, offscreenCommandBuffer, offscreenSignal);
+	const VkSemaphoreSubmitInfo offscreenSignal = makeSemaphoreSubmitInfo(offscreenFinishedSemaphore, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo offscreenCommandBuffer = makeCommandBufferSubmitInfo(frameData.commandBuffers[currentFrame][0]->getHandle());
+	const VkSubmitInfo2 offscreenPassSubmitInfo = makeSubmitInfo(offscreenWait, offscreenCommandBuffer, offscreenSignal);
 
 	// Deferred shading pass
 	if (activeRenderingTechnique == RenderingTechnique::DEFERRED)
@@ -1079,10 +883,10 @@ void MainApp::update()
 	}
 
 	// This is outside of if statement above so that it could be conditionally added to the submit info buffer later in this method
-	const VkSemaphoreSubmitInfo deferredShadingWait = semaphoreSubmitInfo(frameData.geometryBufferPopulationFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
-	const VkSemaphoreSubmitInfo deferredShadingSignal = semaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkCommandBufferSubmitInfo deferredShadingCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][3]->getHandle());
-	const VkSubmitInfo2 deferredShadingPassSubmitInfo = submitInfo(deferredShadingWait, deferredShadingCommandBuffer, deferredShadingSignal);
+	const VkSemaphoreSubmitInfo deferredShadingWait = makeSemaphoreSubmitInfo(frameData.geometryBufferPopulationFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+	const VkSemaphoreSubmitInfo deferredShadingSignal = makeSemaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo deferredShadingCommandBuffer = makeCommandBufferSubmitInfo(frameData.commandBuffers[currentFrame][3]->getHandle());
+	const VkSubmitInfo2 deferredShadingPassSubmitInfo = makeSubmitInfo(deferredShadingWait, deferredShadingCommandBuffer, deferredShadingSignal);
 
 	// Begin command buffer for the post process (TAA resolve) pass
 	frameData.commandBuffers[currentFrame][1]->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
@@ -1112,10 +916,10 @@ void MainApp::update()
 	// hence I don't need to set the wait stages to VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT 0`
 	// The resolve pass samples the scene color and velocity images in the fragment shader, so the wait has to cover
 	// the vertex and fragment stages rather than only color attachment output
-	const VkSemaphoreSubmitInfo postProcessWait = semaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkSemaphoreSubmitInfo postProcessSignal = semaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkCommandBufferSubmitInfo postProcessCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][1]->getHandle());
-	const VkSubmitInfo2 postProcessPassSubmitInfo = submitInfo(postProcessWait, postProcessCommandBuffer, postProcessSignal);
+	const VkSemaphoreSubmitInfo postProcessWait = makeSemaphoreSubmitInfo(frameData.offscreenRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkSemaphoreSubmitInfo postProcessSignal = makeSemaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo postProcessCommandBuffer = makeCommandBufferSubmitInfo(frameData.commandBuffers[currentFrame][1]->getHandle());
+	const VkSubmitInfo2 postProcessPassSubmitInfo = makeSubmitInfo(postProcessWait, postProcessCommandBuffer, postProcessSignal);
 
 	// Begin command buffer for the post process output copies, the UI composite and the presentation copy
 	frameData.commandBuffers[currentFrame][2]->begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr);
@@ -1256,10 +1060,10 @@ void MainApp::update()
 	frameData.commandBuffers[currentFrame][2]->end();
 
 	// Wait on post process pass before doing any transfer on resources written to during the previous stages
-	const VkSemaphoreSubmitInfo outputImageTransferWait = semaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkSemaphoreSubmitInfo outputImageTransferSignal = semaphoreSubmitInfo(frameData.outputImageCopyFinishedSemaphores[swapchainImageIndex], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-	const VkCommandBufferSubmitInfo outputImageTransferCommandBuffer = commandBufferSubmitInfo(frameData.commandBuffers[currentFrame][2]->getHandle());
-	const VkSubmitInfo2 outputImageTransferPassSubmitInfo = submitInfo(outputImageTransferWait, outputImageTransferCommandBuffer, outputImageTransferSignal);
+	const VkSemaphoreSubmitInfo outputImageTransferWait = makeSemaphoreSubmitInfo(frameData.postProcessRenderingFinishedSemaphores[currentFrame], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkSemaphoreSubmitInfo outputImageTransferSignal = makeSemaphoreSubmitInfo(frameData.outputImageCopyFinishedSemaphores[swapchainImageIndex], VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+	const VkCommandBufferSubmitInfo outputImageTransferCommandBuffer = makeCommandBufferSubmitInfo(frameData.commandBuffers[currentFrame][2]->getHandle());
+	const VkSubmitInfo2 outputImageTransferPassSubmitInfo = makeSubmitInfo(outputImageTransferWait, outputImageTransferCommandBuffer, outputImageTransferSignal);
 
 	// Submit all command buffers
 	std::vector<VkSubmitInfo2> submitInfos;
@@ -2068,7 +1872,7 @@ void MainApp::rasterizeObjDeferred()
 // Static glTF casters are submitted through drawGltfStaticShadowCasters using indirect draws.
 void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
 {
-	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
+	const Frustum shadowFrustum = Frustum::fromViewProjection(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	const VkDescriptorSet staticSets[2]{ allGltfMaterialSamplersDescriptorSet->getHandle(), gltfMaterialDescriptorSet->getHandle() };
@@ -2115,7 +1919,7 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 
 					// Skinned and morph-target geometry can move outside its rest-pose bounds; keep it conservative.
 					const bool hasDeformation = node->skin != nullptr || primitive->morphInfo.w > 0u;
-					if (!hasDeformation && primitive->bb.valid && !boundsIntersectFrustum(shadowFrustum, primitive->bb.min, primitive->bb.max, nodeWorld))
+					if (!hasDeformation && primitive->bb.valid && !shadowFrustum.intersectsAABB(primitive->bb.min, primitive->bb.max, nodeWorld))
 					{
 						continue;
 					}
@@ -2157,7 +1961,7 @@ void MainApp::drawGltfShadowCasters(VkCommandBuffer commandBuffer, PipelineData 
 
 void MainApp::drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj)
 {
-	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
+	const Frustum shadowFrustum = Frustum::fromViewProjection(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	const VkDescriptorSet staticSets[2]{ allGltfMaterialSamplersDescriptorSet->getHandle(), gltfMaterialDescriptorSet->getHandle() };
@@ -2203,7 +2007,7 @@ void MainApp::drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, Pipelin
 							continue;
 						}
 
-						if (primitive->bb.valid && !boundsIntersectFrustum(shadowFrustum, primitive->bb.min, primitive->bb.max, nodeWorld))
+						if (primitive->bb.valid && !shadowFrustum.intersectsAABB(primitive->bb.min, primitive->bb.max, nodeWorld))
 						{
 							continue;
 						}
@@ -2277,7 +2081,7 @@ void MainApp::drawGltfStaticShadowCasters(VkCommandBuffer commandBuffer, Pipelin
 // transformed OBJ instances, and visible instances of each model are submitted as one indirect draw.
 void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &pipelineData, const glm::mat4 &viewProj, ShadowCasterFilter filter)
 {
-	const ShadowFrustum shadowFrustum = createShadowFrustum(viewProj);
+	const Frustum shadowFrustum = Frustum::fromViewProjection(viewProj);
 	vkCmdBindPipeline(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipeline->getHandle());
 	vkCmdBindDescriptorSets(commandBuffer, pipelineData.pipeline->getBindPoint(), pipelineData.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 
@@ -2321,7 +2125,7 @@ void MainApp::drawObjShadowCasters(VkCommandBuffer commandBuffer, PipelineData &
 				continue;
 			}
 
-			if (modelData.boundsValid && !boundsIntersectFrustum(shadowFrustum, modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
+			if (modelData.boundsValid && !shadowFrustum.intersectsAABB(modelData.boundsMin, modelData.boundsMax, objInstances[instanceIndex].transform))
 			{
 				continue;
 			}
@@ -5871,7 +5675,7 @@ void MainApp::buildBlas()
 	for (const auto &commandBuffer : allCmdBufs)
 	{
 		commandBuffer->end();
-		commandBufferSubmitInfos.push_back(commandBufferSubmitInfo(commandBuffer->getHandle()));
+		commandBufferSubmitInfos.push_back(makeCommandBufferSubmitInfo(commandBuffer->getHandle()));
 	}
 
 	VkSubmitInfo2 submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
