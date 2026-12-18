@@ -813,7 +813,7 @@ void FluidSimulation::computeFluidSimulation()
 	fluidSimulationPushConstant.timestep = std::clamp(deltaSeconds * 60.0f, 0.0f, 2.0f);
 	fluidSimulationPushConstant.visualizationMode = static_cast<int>(visualizationMode);
 
-	uint32_t fluidSimulationGridSize = to_u32(fluidSimulationPushConstant.gridSize.x * fluidSimulationPushConstant.gridSize.y);
+	uint32_t fluidSimulationGridSize = to_u32_checked(fluidSimulationPushConstant.gridSize.x * fluidSimulationPushConstant.gridSize.y);
 
 	// TODO: for both the advection and gaussian splat shaders, we can refactor to just have one of each shader with different descriptor sets instead
 	// First pass: Compute velocity advection

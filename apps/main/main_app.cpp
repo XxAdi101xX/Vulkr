@@ -3372,7 +3372,7 @@ void MainApp::createDescriptorSetLayouts()
 	VkDescriptorSetLayoutBinding samplerLayoutBinding{};
 	samplerLayoutBinding.binding = 0u;
 	samplerLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	samplerLayoutBinding.descriptorCount = to_u32(textureImageViews.size());
+	samplerLayoutBinding.descriptorCount = to_u32_checked(textureImageViews.size());
 	samplerLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 	samplerLayoutBinding.pImmutableSamplers = nullptr;
 
@@ -3412,11 +3412,11 @@ void MainApp::createDescriptorSetLayouts()
 	// all glTF material sampler descriptor set layout
 	std::vector<VkDescriptorSetLayoutBinding> allGltfMaterialSamplersLayoutBinding =
 	{
-		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr},
-		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
-		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
-		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
-		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32_checked(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr},
+		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32_checked(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32_checked(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32_checked(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
+		{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, to_u32_checked(allGltfMaterials.size()), VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr },
 	};
 	allGltfMaterialSamplersDescriptorSetLayout = std::make_unique<DescriptorSetLayout>(*device, allGltfMaterialSamplersLayoutBinding);
 
@@ -3701,7 +3701,7 @@ void MainApp::createDeferredShadingPipeline()
 		}
 	};
 	specializationData.maxLightCount = maxLightCount;
-	specializationData.totalMaterialCount = to_u32(allGltfMaterials.size());
+	specializationData.totalMaterialCount = to_u32_checked(allGltfMaterials.size());
 
 	VkSpecializationInfo fragmentSpecializationInfo =
 	{
@@ -3783,7 +3783,7 @@ void MainApp::createShadowPipelines()
 		VkSpecializationInfo vertexSpecializationInfo{};
 		VkSpecializationInfo fragmentSpecializationInfo{};
 
-		uint32_t totalMaterialCount = to_u32(allGltfMaterials.size());
+		uint32_t totalMaterialCount = to_u32_checked(allGltfMaterials.size());
 		VkSpecializationMapEntry fragmentEntry{ 0u, 0u, sizeof(uint32_t) };
 		if (gltf)
 		{
@@ -4070,7 +4070,7 @@ std::unique_ptr<Image> MainApp::createTextureImage(const std::string &filename)
 	stbi_image_free(pixels);
 
 	// Create the texture image
-	VkExtent3D extent{ to_u32(texWidth), to_u32(texHeight), 1u };
+	VkExtent3D extent{ to_u32_checked(texWidth), to_u32_checked(texHeight), 1u };
 	std::unique_ptr<Image> textureImage = std::make_unique<Image>(*device, VK_FORMAT_R8G8B8A8_SRGB, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VMA_MEMORY_USAGE_GPU_ONLY /* default values for remaining params */);
 
 	// Transition to the transfer destination, upload, then transition for shader reads in one submission
@@ -4085,7 +4085,7 @@ std::unique_ptr<Image> MainApp::createTextureImage(const std::string &filename)
 		VK_ACCESS_2_NONE,
 		VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 		VK_ACCESS_2_TRANSFER_WRITE_BIT);
-	commandBuffer.copyBufferToImage(stagingBuffer, *textureImage, to_u32(texWidth), to_u32(texHeight));
+	commandBuffer.copyBufferToImage(stagingBuffer, *textureImage, to_u32_checked(texWidth), to_u32_checked(texHeight));
 	commandBuffer.imageBarrier(
 		textureImage->getHandle(),
 		colorSubresourceRange(),
@@ -4394,13 +4394,13 @@ void MainApp::createDescriptorPool()
 				++gltfMeshNodeCount;
 			}
 		}
-		gltfMaterialCount += to_u32(gltfModelRenderingData.gltfModel.materials.size());
+		gltfMaterialCount += to_u32_checked(gltfModelRenderingData.gltfModel.materials.size());
 	}
 
 	// Each glTF material owns a five-sampler set, and the deferred/ray tracing path repeats those five arrays for
 	// every material in the combined buffer (glTF and converted OBJ materials) in one set.
-	const uint32_t combinedMaterialCount{ to_u32(allGltfMaterials.size()) };
-	const uint32_t textureCount{ to_u32(textureImageViews.size()) };
+	const uint32_t combinedMaterialCount{ to_u32_checked(allGltfMaterials.size()) };
+	const uint32_t textureCount{ to_u32_checked(textureImageViews.size()) };
 	const uint32_t modelCount{ to_u32(gltfModelRenderingDataList.size()) };
 
 	// maxSets counts descriptor sets, not descriptors. Deriving it from the descriptor counts over-allocates and
@@ -4434,7 +4434,7 @@ void MainApp::createDescriptorSets()
 
 	textureDescriptorSet->update(
 	{
-		writeDescriptorImage(textureDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textureImageInfos.front(), 0u, to_u32(textureImageInfos.size()))
+		writeDescriptorImage(textureDescriptorSet->getHandle(), 0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, textureImageInfos.front(), 0u, to_u32_checked(textureImageInfos.size()))
 	});
 
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
@@ -4737,7 +4737,7 @@ void MainApp::createDescriptorSets()
 		{
 			writeDescriptorSets[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writeDescriptorSets[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			writeDescriptorSets[i].descriptorCount = to_u32(allGltfMaterials.size());
+			writeDescriptorSets[i].descriptorCount = to_u32_checked(allGltfMaterials.size());
 			writeDescriptorSets[i].dstSet = allGltfMaterialSamplersDescriptorSet->getHandle();
 			writeDescriptorSets[i].dstBinding = static_cast<uint32_t>(i);
 		}
@@ -4941,7 +4941,7 @@ void MainApp::loadObjModel(const std::string &objFilePath)
 
 	// Append the converted materials in load order; the deferred pass resolves them as materialBufferOffset +
 	// local material index, exactly like glTF primitives resolve their model's block.
-	objModelRenderingData.materialBufferOffset = to_u32(allGltfMaterials.size());
+	objModelRenderingData.materialBufferOffset = to_u32_checked(allGltfMaterials.size());
 	objModelRenderingData.materialTextureIDs.reserve(objLoader.materials.size());
 	for (const MaterialObj &material : objLoader.materials)
 	{
@@ -4949,8 +4949,8 @@ void MainApp::loadObjModel(const std::string &objFilePath)
 		objModelRenderingData.materialTextureIDs.push_back(material.textureID);
 	}
 
-	objModelRenderingData.verticesCount = to_u32(objLoader.vertices.size());
-	objModelRenderingData.indicesCount = to_u32(objLoader.indices.size());
+	objModelRenderingData.verticesCount = to_u32_checked(objLoader.vertices.size());
+	objModelRenderingData.indicesCount = to_u32_checked(objLoader.indices.size());
 
 	if (!objLoader.vertices.empty())
 	{
@@ -5049,7 +5049,7 @@ void MainApp::loadGltfModel(const std::string &gltfFilePath)
 
 	// The deferred path indexes one combined material buffer, so the offset has to be the start of this model's
 	// block in allGltfMaterials. createMaterialBuffer appended this model's materials just above.
-	gltfModelRenderingData.materialBufferOffset = to_u32(allGltfMaterials.size() - gltfModelRenderingData.gltfModel.materials.size());
+	gltfModelRenderingData.materialBufferOffset = to_u32_checked(allGltfMaterials.size() - gltfModelRenderingData.gltfModel.materials.size());
 
 	gltfModelRenderingDataList.push_back(std::move(gltfModelRenderingData));
 }
@@ -5773,7 +5773,7 @@ void MainApp::recordGltfBlasRefits(CommandBuffer &commandBuffer)
 
 		VkAccelerationStructureBuildGeometryInfoKHR buildInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
 		buildInfo.flags = blas.flags;
-		buildInfo.geometryCount = to_u32(blas.input.asGeometry.size());
+		buildInfo.geometryCount = to_u32_checked(blas.input.asGeometry.size());
 		buildInfo.pGeometries = blas.input.asGeometry.data();
 		buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
 		buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -5906,12 +5906,12 @@ void MainApp::buildBlas()
 
 			bool emptyGeometry = false;
 			BlasInput staticBlasInput;
-			const uint32_t staticBlasIndex = to_u32(blasInputs.size());
+			const uint32_t staticBlasIndex = to_u32_checked(blasInputs.size());
 
 			for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
 			{
 				const VkDeviceAddress nodeVertexAddress = needsDeformation ? dynamicMesh.vertexAddresses[frame] : baseVertexAddress;
-				const uint32_t primitiveBase = to_u32(m_gltfPrimitiveData[frame].size());
+				const uint32_t primitiveBase = to_u32_checked(m_gltfPrimitiveData[frame].size());
 
 				BlasInput blasInput = gltfNodeToVkGeometryKHR(modelIndex, node, nodeVertexAddress, frame);
 				if (blasInput.asGeometry.empty())
@@ -5920,7 +5920,7 @@ void MainApp::buildBlas()
 					break;
 				}
 
-				const uint32_t blasIndex = needsDeformation ? to_u32(blasInputs.size()) : staticBlasIndex;
+				const uint32_t blasIndex = needsDeformation ? to_u32_checked(blasInputs.size()) : staticBlasIndex;
 				if (needsDeformation)
 				{
 					dynamicMesh.blasIndices[frame] = blasIndex;
@@ -5957,7 +5957,7 @@ void MainApp::buildBlas()
 
 
 	m_blas = std::vector<BlasEntry>(blasInputs.begin(), blasInputs.end());
-	uint32_t blasCount = to_u32(m_blas.size());
+	uint32_t blasCount = to_u32_checked(m_blas.size());
 
 	// Only deformed BLASes may be refitted every frame
 	std::vector<VkBuildAccelerationStructureFlagsKHR> blasBuildFlags(blasCount, buildAccelerationStructureFlags);
@@ -6224,7 +6224,7 @@ void MainApp::buildTlas()
 		}
 	}
 
-	const uint32_t instancesCount = to_u32(templates.size());
+	const uint32_t instancesCount = to_u32_checked(templates.size());
 	m_tlasInstanceSources.reserve(instancesCount);
 
 	for (uint32_t frame = 0u; frame < maxFramesInFlight; ++frame)
@@ -6378,7 +6378,7 @@ void MainApp::recordTlasBuild(CommandBuffer &commandBuffer)
 	buildInfo.dstAccelerationStructure = m_tlases[currentFrame]->accelerationStructure->accelerationStuctureKHR;
 	buildInfo.scratchData.deviceAddress = m_tlasScratchAddresses[currentFrame];
 
-	const uint32_t instancesCount = to_u32(m_tlasInstanceSources.size());
+	const uint32_t instancesCount = to_u32_checked(m_tlasInstanceSources.size());
 	VkAccelerationStructureBuildRangeInfoKHR buildOffsetInfo{ instancesCount, 0u, 0u, 0u };
 	const VkAccelerationStructureBuildRangeInfoKHR *pBuildOffsetInfo = &buildOffsetInfo;
 
@@ -6543,7 +6543,7 @@ void MainApp::createRaytracingPipeline()
 		{ 1u, offsetof(SpecializationData, totalMaterialCount), sizeof(uint32_t) }
 	};
 	specializationData.maxLightCount = maxLightCount;
-	specializationData.totalMaterialCount = to_u32(allGltfMaterials.size());
+	specializationData.totalMaterialCount = to_u32_checked(allGltfMaterials.size());
 
 	VkSpecializationInfo rayGenSpecializationInfo;
 	rayGenSpecializationInfo.mapEntryCount = 0;

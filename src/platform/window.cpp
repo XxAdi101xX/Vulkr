@@ -86,7 +86,7 @@ void windowSizeCallback(GLFWwindow *window, int width, int height)
 	if (Window *windowClassHandle = reinterpret_cast<Window *>(glfwGetWindowUserPointer(window)))
 	{
 		const Platform &platform = windowClassHandle->getPlatform();
-		platform.handleWindowResize(to_u32(width), to_u32(height));
+		platform.handleWindowResize(to_u32_checked(width), to_u32_checked(height));
 	}
 }
 

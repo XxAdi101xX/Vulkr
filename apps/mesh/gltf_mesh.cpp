@@ -146,7 +146,7 @@ uint32_t getBaseColorTextureSlot(const tg3_model &model, int32_t materialIndex)
 	}
 
 	const int32_t imageIndex = model.textures[textureIndex].source;
-	return imageIndex >= 0 ? to_u32(imageIndex) : 0u;
+	return imageIndex >= 0 ? to_u32_checked(imageIndex) : 0u;
 }
 
 void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &parentMatrix, MergedMeshGeometry &meshData)
@@ -206,7 +206,7 @@ void collectNode(const tg3_model &model, int32_t nodeIndex, const glm::mat4 &par
 					.texCoord = texCoord,
 					.textureIndex = textureIndex,
 				});
-				meshData.indices.emplace_back(to_u32(meshData.vertices.size()) - 1u);
+				meshData.indices.emplace_back(to_u32_checked(meshData.vertices.size()) - 1u);
 			}
 		}
 	}

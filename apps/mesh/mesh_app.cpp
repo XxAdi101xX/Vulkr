@@ -158,8 +158,8 @@ void MeshApp::createModels()
 		MergedMeshAsset asset = loadMergedMeshAsset(modelPath);
 
 		// Slots are shared by the whole scene, so this model's images start where the previous model's ended
-		const uint32_t firstTextureSlot = to_u32(m_textureData.size());
-		const uint32_t textureCount = to_u32(asset.textures.size());
+		const uint32_t firstTextureSlot = to_u32_checked(m_textureData.size());
+		const uint32_t textureCount = to_u32_checked(asset.textures.size());
 
 		for (GltfVertex &vertex : asset.mesh.vertices)
 		{
@@ -170,7 +170,7 @@ void MeshApp::createModels()
 
 		MeshModel model;
 		model.name = std::filesystem::path(modelPath).stem().string();
-		model.meshletCount = to_u32(meshletData.meshlets.size());
+		model.meshletCount = to_u32_checked(meshletData.meshlets.size());
 
 		// A vertex is a packed position, a texture coordinate and a texture slot, 24 bytes including the std430 padding
 		model.vertexBuffer = createBuffer(meshletData.vertices.data(), meshletData.vertices.size() * sizeof(MeshletVertex), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -342,7 +342,7 @@ void MeshApp::createTextures()
 	};
 	m_texturePool = std::make_unique<DescriptorPool>(*m_device, poolSizes, 1u, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT);
 
-	const uint32_t textureCount = to_u32(m_textureViews.size());
+	const uint32_t textureCount = to_u32_checked(m_textureViews.size());
 	const VkDescriptorSetLayout textureSetLayoutHandle = m_textureSetLayout->getHandle();
 	VkDescriptorSetVariableDescriptorCountAllocateInfo variableDescriptorCountInfo{
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,

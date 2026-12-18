@@ -54,7 +54,7 @@ Device::Device(std::unique_ptr<PhysicalDevice> &&selectedPhysicalDevice, VkSurfa
 	}
 
 	// Prepare the device queues
-	uint32_t queueFamilyPropertiesCount{ to_u32(this->physicalDevice->getQueueFamilyProperties().size()) };
+	uint32_t queueFamilyPropertiesCount{ to_u32_checked(this->physicalDevice->getQueueFamilyProperties().size()) };
 	std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
 	queueCreateInfos.reserve(queueFamilyPropertiesCount);
 	std::vector<std::vector<float>> queuePriorities(queueFamilyPropertiesCount);

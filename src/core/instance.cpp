@@ -155,7 +155,7 @@ Instance::Instance(std::string applicationName)
 	VkInstanceCreateInfo instanceCreateInfo{
 		.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
 		.pApplicationInfo = &appInfo,
-		.enabledExtensionCount = to_u32(extensions.size()),
+		.enabledExtensionCount = to_u32_checked(extensions.size()),
 		.ppEnabledExtensionNames = extensions.data(),
 	};
 

@@ -106,7 +106,7 @@ void ObjLoader::loadModel(const char *filename)
 
 				if (uniqueVertices.count(newVertex) == 0)
 				{
-					uniqueVertices[newVertex] = to_u32(vertices.size());
+					uniqueVertices[newVertex] = to_u32_checked(vertices.size());
 					vertices.push_back(newVertex);
 				}
 
