@@ -56,7 +56,8 @@ public:
 		const VkPresentModeKHR presentMode,
 		const std::set<VkImageUsageFlagBits> &imageUsageFlags,
 		uint32_t graphicsQueueFamilyIndex,
-		uint32_t presentQueueFamilyIndex);
+		uint32_t presentQueueFamilyIndex,
+		VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
 	~Swapchain();
 
 	Swapchain(const Swapchain &) = delete;
@@ -95,10 +96,12 @@ private:
 	/* All available present modes available to use */
 	std::vector<VkPresentModeKHR> availablePresentModes{};
 
-	/* A list of present modes in decreasing priority */
-	const std::vector<VkPresentModeKHR> presentModePriorityList = {
-		VK_PRESENT_MODE_FIFO_KHR, /* Ideal option */
-		VK_PRESENT_MODE_MAILBOX_KHR
+	/* Fallback order when the requested present mode is unsupported; FIFO is guaranteed to be supported */
+	const std::vector<VkPresentModeKHR> presentModeFallbackPriority = {
+		VK_PRESENT_MODE_IMMEDIATE_KHR,
+		VK_PRESENT_MODE_MAILBOX_KHR,
+		VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+		VK_PRESENT_MODE_FIFO_KHR
 	};
 
 	/* A list of surface formats in descreasing priority */

@@ -721,6 +721,9 @@ private:
 	RenderingTechnique activeRenderingTechnique{ RenderingTechnique::FORWARD };
 	bool temporalAntiAliasingEnabled{ false };
 	bool shadowMapsDisabled{ false };
+	// Off by default: Immediate presentation, with Mailbox/FIFO_RELAXED/FIFO fallback, instead of vsync
+	bool vsyncEnabled{ false };
+	bool presentModeChangePending{ false };
 
 	RasterizationPushConstants rasterizationPushConstants;
 	RaytracingPushConstants raytracingPushConstants;
@@ -805,6 +808,8 @@ private:
 	void createSurface();
 	void createDevice();
 	void createSwapchain();
+	void recreateSwapchainForPresentMode(VkPresentModeKHR requestedPresentMode);
+	VkPresentModeKHR getRequestedPresentMode() const;
 	void createImageResourcesForFrames();
 	void createMainRenderPass();
 	void createPostRenderPass();

@@ -35,6 +35,7 @@
 #include "core/render_pass_builder.h"
 #include "core/vulkan_formats.h"
 #include "core/vulkan_helpers.h"
+#include "core/vulkan_strings.h"
 #include "rendering/frustum.h"
 #include "rendering/graphics_pipeline_builder.h"
 #include "rendering/ray_tracing_helpers.h"
@@ -457,6 +458,12 @@ void MainApp::prepare()
 
 void MainApp::update()
 {
+	if (presentModeChangePending)
+	{
+		presentModeChangePending = false;
+		recreateSwapchainForPresentMode(getRequestedPresentMode());
+	}
+
 	cameraController->update(getDeltaTime());
 
 	fencePool->wait(&frameData.inFlightFences[currentFrame]);
@@ -937,6 +944,14 @@ void MainApp::drawImGuiInterface()
 				resetFrameSinceViewChange();
 				changed = false;
 			}
+
+			if (ImGui::Checkbox("VSync", &vsyncEnabled))
+			{
+				presentModeChangePending = true;
+			}
+			ImGui::SameLine();
+			const std::string_view presentModeName = to_string(swapchain->getProperties().presentMode);
+			ImGui::TextDisabled("(Present mode: %.*s)", static_cast<int>(presentModeName.size()), presentModeName.data());
 
 			// Shared display exposure for every rendering technique; the post-process resolve applies it
 			changed |= ImGui::SliderFloat("Global brightness", &postProcessPushConstants.brightness, 0.05f, 10.0f, "%.2f");
@@ -2214,12 +2229,66 @@ void MainApp::createDevice()
 	device = std::make_unique<Device>(std::move(physicalDevice), m_surface, deviceExtensions);
 }
 
+VkPresentModeKHR MainApp::getRequestedPresentMode() const
+{
+	return vsyncEnabled ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+}
+
 void MainApp::createSwapchain()
 {
 	const std::set<VkImageUsageFlagBits> imageUsageFlags{ VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT };
-	swapchain = std::make_unique<Swapchain>(*device, m_surface, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, imageUsageFlags, m_graphicsQueue->getFamilyIndex(), m_presentQueue->getFamilyIndex());
+	swapchain = std::make_unique<Swapchain>(*device, m_surface, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, getRequestedPresentMode(), imageUsageFlags, m_graphicsQueue->getFamilyIndex(), m_presentQueue->getFamilyIndex());
 
 	postProcessPushConstants.imageExtent = glm::vec2(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height);
+}
+
+void MainApp::recreateSwapchainForPresentMode(VkPresentModeKHR requestedPresentMode)
+{
+	if (swapchain->getProperties().presentMode == requestedPresentMode)
+	{
+		return;
+	}
+
+	// The presentation engine may still be reading the old swapchain images; retire it cleanly before destroying it
+	device->waitIdle();
+
+	const std::set<VkImageUsageFlagBits> imageUsageFlags{ VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT };
+	std::unique_ptr<Swapchain> newSwapchain = std::make_unique<Swapchain>(
+		*device,
+		m_surface,
+		VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+		requestedPresentMode,
+		imageUsageFlags,
+		m_graphicsQueue->getFamilyIndex(),
+		m_presentQueue->getFamilyIndex(),
+		swapchain->getHandle());
+
+	// Render passes, framebuffers and pipelines still reference the old extent and format, so a present mode
+	// switch is only safe when those stay identical
+	const SwapchainProperties &oldProperties = swapchain->getProperties();
+	const SwapchainProperties &newProperties = newSwapchain->getProperties();
+	if (newProperties.surfaceFormat.format != oldProperties.surfaceFormat.format ||
+		newProperties.imageExtent.width != oldProperties.imageExtent.width ||
+		newProperties.imageExtent.height != oldProperties.imageExtent.height)
+	{
+		LOGEANDABORT("Present mode switch changed the swapchain format or extent; recreating render targets is not supported");
+	}
+
+	swapchain = std::move(newSwapchain);
+
+	// The device is idle, so no frame is using the old swapchain; reset the per-image state for the new images
+	const size_t imageCount = swapchain->getImages().size();
+	imagesInFlight.assign(imageCount, VK_NULL_HANDLE);
+	if (frameData.outputImageCopyFinishedSemaphores.size() < imageCount)
+	{
+		const size_t previousCount = frameData.outputImageCopyFinishedSemaphores.size();
+		frameData.outputImageCopyFinishedSemaphores.resize(imageCount, VK_NULL_HANDLE);
+		for (size_t i = previousCount; i < imageCount; ++i)
+		{
+			frameData.outputImageCopyFinishedSemaphores[i] = semaphorePool->requestSemaphore();
+			setDebugUtilsObjectName(device->getHandle(), frameData.outputImageCopyFinishedSemaphores[i], "outputImageCopyFinishedSemaphores for swapchain image #" + std::to_string(i));
+		}
+	}
 }
 
 void MainApp::setupCamera()

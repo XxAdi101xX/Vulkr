@@ -40,9 +40,12 @@ Swapchain::Swapchain(
 	const VkPresentModeKHR presentMode,
 	const std::set<VkImageUsageFlagBits> &imageUsageFlags,
 	uint32_t graphicsQueueFamilyIndex,
-	uint32_t presentQueueFamilyIndex) :
+	uint32_t presentQueueFamilyIndex,
+	VkSwapchainKHR oldSwapchain) :
 	device{ device }, surface{ surface }
 {
+	properties.oldSwapchain = oldSwapchain;
+
 	uint32_t surfaceFormatCount{ 0u };
 	VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(this->device.getPhysicalDevice().getHandle(), surface, &surfaceFormatCount, nullptr));
 	availableSurfaceFormats.resize(surfaceFormatCount);
@@ -133,6 +136,7 @@ void Swapchain::create(uint32_t graphicsQueueFamilyIndex, uint32_t presentQueueF
 	};
 
 	VK_CHECK(vkCreateSwapchainKHR(device.getHandle(), &createInfo, nullptr, &handle));
+	properties.oldSwapchain = VK_NULL_HANDLE;
 
 	// Get the swapchain images after it's been created
 	std::vector<VkImage> imageHandles;
@@ -316,25 +320,23 @@ VkPresentModeKHR Swapchain::choosePresentMode(VkPresentModeKHR requestedPresentM
 {
 	auto presentModeIt = std::find(availablePresentModes.begin(), availablePresentModes.end(), requestedPresentMode);
 
-	if (presentModeIt == availablePresentModes.end())
+	if (presentModeIt != availablePresentModes.end())
 	{
-		// If nothing found, default to FIFO since that's guarenteed to be supported
-		VkPresentModeKHR chosenPresentMode = VK_PRESENT_MODE_FIFO_KHR;
-
-		for (auto &present_mode : presentModePriorityList)
-		{
-			if (std::find(availablePresentModes.begin(), availablePresentModes.end(), present_mode) != availablePresentModes.end())
-			{
-				chosenPresentMode = present_mode;
-			}
-		}
-
-		LOGW("(Swapchain) Present mode '{}' not supported. Selecting '{}'.", requestedPresentMode, chosenPresentMode);
-		return chosenPresentMode;
+		LOGI("(Swapchain) Present mode selected: {}", requestedPresentMode);
+		return *presentModeIt;
 	}
 
-	LOGI("(Swapchain) Present mode selected: {}", requestedPresentMode);
-	return *presentModeIt;
+	for (const VkPresentModeKHR fallbackPresentMode : presentModeFallbackPriority)
+	{
+		if (std::find(availablePresentModes.begin(), availablePresentModes.end(), fallbackPresentMode) != availablePresentModes.end())
+		{
+			LOGW("(Swapchain) Present mode '{}' not supported. Selecting '{}'.", requestedPresentMode, fallbackPresentMode);
+			return fallbackPresentMode;
+		}
+	}
+
+	// FIFO is required by the Vulkan specification, so the loop above should always return
+	LOGEANDABORT("No supported present mode was found.");
 }
 
 } // namespace vulkr
