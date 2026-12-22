@@ -3576,6 +3576,9 @@ void MainApp::createMaterialBuffer(GltfModelRenderingData &gltfModelRenderingDat
 			gltfMaterial.PhysicalDescriptorTextureSet = material.extension.specularGlossinessTexture != nullptr ? material.texCoordSets.specularGlossiness : -1;
 			gltfMaterial.colorTextureSet = material.extension.diffuseTexture != nullptr ? material.texCoordSets.baseColor : -1;
 			gltfMaterial.diffuseFactor = material.extension.diffuseFactor;
+			// Forward, ray tracing any-hit and shadow alpha tests all read the base-color factor.
+			// Specular glossiness stores the equivalent alpha factor in diffuseFactor instead.
+			gltfMaterial.baseColorFactor = material.extension.diffuseFactor;
 			gltfMaterial.specularFactor = glm::vec4(material.extension.specularFactor, 1.0f);
 		}
 
