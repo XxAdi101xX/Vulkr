@@ -814,6 +814,7 @@ void FluidSimulation::computeFluidSimulation()
 	fluidSimulationPushConstant.visualizationMode = static_cast<int>(visualizationMode);
 
 	uint32_t fluidSimulationGridSize = to_u32_checked(fluidSimulationPushConstant.gridSize.x * fluidSimulationPushConstant.gridSize.y);
+	const uint32_t fluidWorkgroupCount = (fluidSimulationGridSize + m_workGroupSize - 1u) / m_workGroupSize;
 
 	// TODO: for both the advection and gaussian splat shaders, we can refactor to just have one of each shader with different descriptor sets instead
 	// First pass: Compute velocity advection
@@ -821,7 +822,7 @@ void FluidSimulation::computeFluidSimulation()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipeline->getBindPoint(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipeline->getBindPoint(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 	// Ensures that compute shader has finished its writing before the transfer operation is done and ensures that it completes before any future compute operations
 	copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
@@ -831,7 +832,7 @@ void FluidSimulation::computeFluidSimulation()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipeline->getBindPoint(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipeline->getBindPoint(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 	copyFluidOutputTextureToInputTexture(fluidDensityInputImageView->getImage());
 
@@ -842,7 +843,7 @@ void FluidSimulation::computeFluidSimulation()
 		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipeline->getBindPoint(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipeline->getBindPoint(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 		vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 		copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
 
@@ -850,7 +851,7 @@ void FluidSimulation::computeFluidSimulation()
 		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipeline->getBindPoint(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipeline->getBindPoint(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 		vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 		copyFluidOutputTextureToInputTexture(fluidDensityInputImageView->getImage());
 
@@ -864,7 +865,7 @@ void FluidSimulation::computeFluidSimulation()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipeline->getBindPoint(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipeline->getBindPoint(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 	copyFluidOutputTextureToInputTexture(fluidVelocityDivergenceInputImageView->getImage());
 
@@ -876,7 +877,7 @@ void FluidSimulation::computeFluidSimulation()
 
 	for (int i = 0; i < jacobiIterationCount; ++i)
 	{
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 		copyFluidOutputTextureToInputTexture(fluidPressureInputImageView->getImage());
 	}
 
@@ -885,7 +886,7 @@ void FluidSimulation::computeFluidSimulation()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipeline->getBindPoint(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipeline->getBindPoint(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 	copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
 
@@ -895,7 +896,7 @@ void FluidSimulation::computeFluidSimulation()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &visualizationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(fluidSimulationGridSize / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
 
 	// Release
 	if (m_graphicsQueue->getFamilyIndex() != m_computeQueue->getFamilyIndex())

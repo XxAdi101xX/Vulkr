@@ -1092,11 +1092,13 @@ void MainApp::computeParticles()
 		LOGEANDABORT("Gotta verify this logic since we have assumed that computeQueue == graphicsQueue so far");
 	}
 
+	const uint32_t particleWorkgroupCount = (to_u32(computeParticlesPushConstants.particleCount) + m_workGroupSize - 1u) / m_workGroupSize;
+
 	// First pass: Calculate particle movement
 	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleCalculate.pipeline->getBindPoint(), pipelines.computeParticleCalculate.pipeline->getHandle());
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleCalculate.pipeline->getBindPoint(), pipelines.computeParticleCalculate.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &particleComputeDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleCalculate.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ComputeParticlesPushConstants), &computeParticlesPushConstants);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(computeParticlesPushConstants.particleCount / m_workGroupSize) + 1u, 1u, 1u);
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), particleWorkgroupCount, 1u, 1u);
 
 	// Add memory barrier to ensure that the computer shader has finished writing to the buffer
 	frameData.commandBuffers[currentFrame][0]->memoryBarrier(
@@ -1108,7 +1110,7 @@ void MainApp::computeParticles()
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleIntegrate.pipeline->getBindPoint(), pipelines.computeParticleIntegrate.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &particleComputeDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleIntegrate.pipeline->getBindPoint(), pipelines.computeParticleIntegrate.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &objectDescriptorSets[currentFrame]->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeParticleIntegrate.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(ComputeParticlesPushConstants), &computeParticlesPushConstants);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), to_u32(computeParticlesPushConstants.particleCount / m_workGroupSize) + 1u, 1u, 1u); // round up invocation
+	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), particleWorkgroupCount, 1u, 1u);
 
 }
 

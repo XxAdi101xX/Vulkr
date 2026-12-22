@@ -60,6 +60,10 @@ void main()
 {
 	float TIME_FACTOR = 0.05;
 	uint globalInvocationId = gl_GlobalInvocationID.x;
+	if (globalInvocationId >= uint(pushConstant.particleCount))
+	{
+		return;
+	}
 	vec4 position = particles[globalInvocationId].position;
 	vec4 velocity = particles[globalInvocationId].velocity;
 	vec4 positionDelta = pushConstant.deltaTime * TIME_FACTOR * velocity;
