@@ -1693,10 +1693,8 @@ std::unique_ptr<Image> FluidSimulation::createTextureImageWithInitialValue(uint3
 	std::unique_ptr<Buffer> stagingBuffer = std::make_unique<Buffer>(*device, bufferInfo, memoryInfo);
 
 	// Initialize the texture with the initial values
-	const float initalValue = 0.0f;
-
-	std::vector<float> initialTextureData(static_cast<size_t>(imageSize / sizeof(float)), initalValue);
-	stagingBuffer->update(initialTextureData.data(), imageSize, 0u);
+	std::vector<uint8_t> initialTextureData(static_cast<size_t>(imageSize), 0u);
+	stagingBuffer->update(initialTextureData, 0u);
 
 	// Create the texture image
 	VkExtent3D extent{ texWidth, texHeight, 1u };
