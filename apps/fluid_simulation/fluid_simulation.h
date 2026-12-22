@@ -190,8 +190,8 @@ private:
 
 	size_t currentFrame{ 0 };
 
-	// Timestamp of the previous simulation step, used to convert the frame delta into 1/60 s steps
-	std::chrono::steady_clock::time_point lastFrameTime{ std::chrono::steady_clock::now() };
+	// Timestamp of the previous simulation step, used to convert the frame delta into 1/60 s steps; set at the end of prepare()
+	std::chrono::steady_clock::time_point lastFrameTime{};
 
 	struct Pipelines
 	{

@@ -213,6 +213,9 @@ void FluidSimulation::prepare()
 
 	createSemaphoreAndFencePools();
 	setupSynchronizationObjects();
+
+	// Start the simulation clock after all one-time setup so the first frame does not absorb the startup time
+	lastFrameTime = std::chrono::steady_clock::now();
 }
 
 void FluidSimulation::update()
@@ -753,6 +756,13 @@ void FluidSimulation::computeFluidSimulation()
 	// Third pass: Compute velocity and density gaussian splat from key input; if splatForce is 0, we don't have to run this pass
 	if (fluidSimulationPushConstant.splatForce != glm::vec3(0.0f))
 	{
+		// Cursor movement is accumulated in grid pixels for this frame, so divide by the number of 1/60 s simulation steps
+		// to get a velocity in pixels per step and keep the injected motion independent of the frame rate
+		if (fluidSimulationPushConstant.timestep > 0.0f)
+		{
+			fluidSimulationPushConstant.splatForce /= fluidSimulationPushConstant.timestep;
+		}
+
 		dispatchFieldPass(pipelines.computeVelocityGaussianSplat, velocityFieldIndex);
 		dispatchFieldPass(pipelines.computeDensityGaussianSplat, densityFieldIndex);
 		fluidSimulationPushConstant.splatForce = glm::vec3(0.0f); // Reset to zero; will be overriden by the inputController if it detects any mouse drags
