@@ -173,21 +173,20 @@ private:
 		std::array<std::array<std::shared_ptr<CommandBuffer>, commandBufferCountForFrame>, maxFramesInFlight> commandBuffers;
 	} frameData;
 
-	// Fluid velocity textures
-	std::unique_ptr<ImageView> fluidVelocityInputImageView;
-	std::unique_ptr<ImageView> fluidVelocityDivergenceInputImageView;
-	std::unique_ptr<ImageView> fluidPressureInputImageView;
-	std::unique_ptr<ImageView> fluidDensityInputImageView;
-	std::unique_ptr<ImageView> fluidSimulationOutputImageView; // Generic backbuffer for all of the fluid simulation stages
+	// Fluid fields, each double buffered so a pass reads the current slot and writes the other without a copy
+	static constexpr size_t velocityFieldIndex{ 0 };
+	static constexpr size_t divergenceFieldIndex{ 1 };
+	static constexpr size_t pressureFieldIndex{ 2 };
+	static constexpr size_t densityFieldIndex{ 3 };
+	static constexpr size_t fluidFieldCount{ 4 };
+	std::array<std::array<std::unique_ptr<ImageView>, 2>, fluidFieldCount> fluidFieldImageViews;
 	std::unique_ptr<ImageView> visualizationOutputImageView; // Colour-mapped view of the field selected by visualizationMode; the ImGui overlay is drawn into it before it is blitted to the swapchain
 
 	// Descriptor sets
-	std::unique_ptr<DescriptorSet> fluidSimulationInputDescriptorSet;
-	std::unique_ptr<DescriptorSet> fluidSimulationOutputDescriptorSet;
+	std::array<std::unique_ptr<DescriptorSet>, 1u << fluidFieldCount> fluidFieldInputDescriptorSets; // Indexed by the bitmask of current field slots
+	std::array<std::array<std::unique_ptr<DescriptorSet>, 2>, fluidFieldCount> fluidFieldOutputDescriptorSets;
 	std::unique_ptr<DescriptorSet> visualizationOutputDescriptorSet;
-	// Jacobi ping-pong sets: read the pressure image written by the previous iteration (the shared output image) and write the pressure input image, respectively
-	std::unique_ptr<DescriptorSet> jacobiInputFromOutputDescriptorSet;
-	std::unique_ptr<DescriptorSet> jacobiOutputToPressureDescriptorSet;
+	std::array<uint32_t, fluidFieldCount> fluidFieldSlots{ 0u, 0u, 0u, 0u }; // Current slot per field; flips after every pass that writes that field
 
 	size_t currentFrame{ 0 };
 
@@ -237,7 +236,8 @@ private:
 
 	// Subroutines
 	void computeFluidSimulation();
-	void copyFluidOutputTextureToInputTexture(const Image *imageToCopyTo);
+	VkDescriptorSet getCurrentFluidFieldInputDescriptorSet() const;
+	void addComputeToComputeMemoryBarrier();
 	glm::vec2 cursorPositionToGridPosition(double cursorX, double cursorY) const;
 	void cleanupSwapchain();
 	void createInstance();

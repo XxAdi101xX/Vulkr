@@ -106,21 +106,30 @@ void FluidSimulation::cleanupSwapchain()
 	swapchain.reset();
 
 	// Descriptor Sets
-	fluidSimulationInputDescriptorSet.reset();
-	fluidSimulationOutputDescriptorSet.reset();
+	for (auto &descriptorSet : fluidFieldInputDescriptorSets)
+	{
+		descriptorSet.reset();
+	}
+	for (auto &fieldDescriptorSets : fluidFieldOutputDescriptorSets)
+	{
+		for (auto &descriptorSet : fieldDescriptorSets)
+		{
+			descriptorSet.reset();
+		}
+	}
 	visualizationOutputDescriptorSet.reset();
-	jacobiInputFromOutputDescriptorSet.reset();
-	jacobiOutputToPressureDescriptorSet.reset();
 
 	imguiFramebuffer.reset();
 	imguiRenderPass.renderPass.reset();
 
 	// Textures
-	fluidVelocityInputImageView.reset();
-	fluidVelocityDivergenceInputImageView.reset();
-	fluidPressureInputImageView.reset();
-	fluidDensityInputImageView.reset();
-	fluidSimulationOutputImageView.reset();
+	for (auto &fieldViews : fluidFieldImageViews)
+	{
+		for (auto &imageView : fieldViews)
+		{
+			imageView.reset();
+		}
+	}
 	visualizationOutputImageView.reset();
 
 	descriptorPool.reset();
@@ -642,198 +651,40 @@ void FluidSimulation::handleFocusChange(bool isFocused)
 }
 
 /* Private methods start here */
-void FluidSimulation::copyFluidOutputTextureToInputTexture(const Image *imageToCopyTo)
+VkDescriptorSet FluidSimulation::getCurrentFluidFieldInputDescriptorSet() const
 {
-	// Layout transitions for the fluidSimulationOutputImageView as a transfer src and the imageToCopyTo as the transfer dst
-	VkImageSubresourceRange subresourceRange = {};
-	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	subresourceRange.baseMipLevel = 0u;
-	subresourceRange.levelCount = 1u;
-	subresourceRange.baseArrayLayer = 0u;
-	subresourceRange.layerCount = 1u;
+	const uint32_t slotMask = fluidFieldSlots[velocityFieldIndex]
+		| (fluidFieldSlots[divergenceFieldIndex] << 1u)
+		| (fluidFieldSlots[pressureFieldIndex] << 2u)
+		| (fluidFieldSlots[densityFieldIndex] << 3u);
+	return fluidFieldInputDescriptorSets[slotMask]->getHandle();
+}
 
-	VkImageMemoryBarrier2 transitionImageToCopyLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionImageToCopyLayoutBarrier.pNext = nullptr;
-	transitionImageToCopyLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // The imageToCopyTo is read in a compute shader
-	transitionImageToCopyLayoutBarrier.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	transitionImageToCopyLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Image will be written to
-	transitionImageToCopyLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionImageToCopyLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionImageToCopyLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionImageToCopyLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionImageToCopyLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionImageToCopyLayoutBarrier.image = imageToCopyTo->getHandle();
-	transitionImageToCopyLayoutBarrier.subresourceRange = subresourceRange;
+void FluidSimulation::addComputeToComputeMemoryBarrier()
+{
+	// Order the preceding pass's sampled reads and storage writes before the next pass's reads and writes
+	VkMemoryBarrier2 memoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+	memoryBarrier.pNext = nullptr;
+	memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	memoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+	memoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	memoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 
-	VkImageMemoryBarrier2 transitionFluidSimulationOutputLayoutBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-	transitionFluidSimulationOutputLayoutBarrier.pNext = nullptr;
-	transitionFluidSimulationOutputLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // The fluidSimluationOutputTexture is written to in a compute shader
-	transitionFluidSimulationOutputLayoutBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-	transitionFluidSimulationOutputLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Image will be read as transfer source
-	transitionFluidSimulationOutputLayoutBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-	transitionFluidSimulationOutputLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionFluidSimulationOutputLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	transitionFluidSimulationOutputLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionFluidSimulationOutputLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionFluidSimulationOutputLayoutBarrier.image = fluidSimulationOutputImageView->getImage()->getHandle();
-	transitionFluidSimulationOutputLayoutBarrier.subresourceRange = subresourceRange;
-
-	std::array<VkImageMemoryBarrier2, 2> imageTransitionForTransferMemoryBarriers{ transitionImageToCopyLayoutBarrier, transitionFluidSimulationOutputLayoutBarrier };
 	VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
 	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
+	dependencyInfo.dependencyFlags = 0u;
+	dependencyInfo.memoryBarrierCount = 1u;
+	dependencyInfo.pMemoryBarriers = &memoryBarrier;
 	dependencyInfo.bufferMemoryBarrierCount = 0u;
 	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = to_u32(imageTransitionForTransferMemoryBarriers.size());
-	dependencyInfo.pImageMemoryBarriers = imageTransitionForTransferMemoryBarriers.data();
-
-	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-
-	// Copy fluidVelocityOutputTextures to imageToCopyTo
-	VkImageCopy fluidVelocityTextureCopyRegion{};
-	fluidVelocityTextureCopyRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
-	fluidVelocityTextureCopyRegion.srcOffset = { 0, 0, 0 };
-	fluidVelocityTextureCopyRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
-	fluidVelocityTextureCopyRegion.dstOffset = { 0, 0, 0 };
-	fluidVelocityTextureCopyRegion.extent = { swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, 1u };
-
-	vkCmdCopyImage(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidSimulationOutputImageView->getImage()->getHandle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, imageToCopyTo->getHandle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &fluidVelocityTextureCopyRegion);
-
-	// Layout transitions for the fluidVelocityOutputTextures and the imageToCopyTo as general
-	transitionImageToCopyLayoutBarrier.pNext = nullptr;
-	transitionImageToCopyLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait for write transfer to finish
-	transitionImageToCopyLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-	transitionImageToCopyLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // The texture will be used as as a read target in a compute shader
-	transitionImageToCopyLayoutBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-	transitionImageToCopyLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transitionImageToCopyLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionImageToCopyLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionImageToCopyLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionImageToCopyLayoutBarrier.image = imageToCopyTo->getHandle();
-	transitionImageToCopyLayoutBarrier.subresourceRange = subresourceRange;
-
-	transitionFluidSimulationOutputLayoutBarrier.pNext = nullptr;
-	transitionFluidSimulationOutputLayoutBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; // Wait for transfer to finish as the src
-	transitionFluidSimulationOutputLayoutBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-	transitionFluidSimulationOutputLayoutBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; // Image will be written to in a compute shader
-	transitionFluidSimulationOutputLayoutBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-	transitionFluidSimulationOutputLayoutBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	transitionFluidSimulationOutputLayoutBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	transitionFluidSimulationOutputLayoutBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionFluidSimulationOutputLayoutBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transitionFluidSimulationOutputLayoutBarrier.image = fluidSimulationOutputImageView->getImage()->getHandle();
-	transitionFluidSimulationOutputLayoutBarrier.subresourceRange = subresourceRange;
-
-	std::array<VkImageMemoryBarrier2, 2> imageTransitionForComputeUsageMemoryBarriers{ transitionImageToCopyLayoutBarrier, transitionFluidSimulationOutputLayoutBarrier };
-	dependencyInfo.pNext = nullptr;
-	dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-	dependencyInfo.memoryBarrierCount = 0u;
-	dependencyInfo.pMemoryBarriers = nullptr;
-	dependencyInfo.bufferMemoryBarrierCount = 0u;
-	dependencyInfo.pBufferMemoryBarriers = nullptr;
-	dependencyInfo.imageMemoryBarrierCount = to_u32(imageTransitionForComputeUsageMemoryBarriers.size());
-	dependencyInfo.pImageMemoryBarriers = imageTransitionForComputeUsageMemoryBarriers.data();
+	dependencyInfo.imageMemoryBarrierCount = 0u;
+	dependencyInfo.pImageMemoryBarriers = nullptr;
 
 	vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
 }
 
 void FluidSimulation::computeFluidSimulation()
 {
-	// Acquire
-	if (m_graphicsQueue->getFamilyIndex() != m_computeQueue->getFamilyIndex())
-	{
-		LOGEANDABORT("Gotta verify this logic since we have assumed that computeQueue == graphicsQueue so far");
-		// TODO this code has not been tested or verified; gotta check if the src and dst stage/access values are correct
-		VkImageSubresourceRange subresourceRange = {};
-		subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		subresourceRange.baseMipLevel = 0u;
-		subresourceRange.levelCount = 1u;
-		subresourceRange.baseArrayLayer = 0u;
-		subresourceRange.layerCount = 1u;
-
-		VkImageMemoryBarrier2 fluidVelocityInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidVelocityInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		fluidVelocityInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidVelocityInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidVelocityInputTextureImageMemoryBarrier.image = fluidVelocityInputImageView->getImage()->getHandle();
-		fluidVelocityInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidVelocityDivergenceInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.image = fluidVelocityDivergenceInputImageView->getImage()->getHandle();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidPressureInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidPressureInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		fluidPressureInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidPressureInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidPressureInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidPressureInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidPressureInputTextureImageMemoryBarrier.image = fluidPressureInputImageView->getImage()->getHandle();
-		fluidPressureInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidDensityInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidDensityInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		fluidDensityInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidDensityInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidDensityInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidDensityInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidDensityInputTextureImageMemoryBarrier.image = fluidDensityInputImageView->getImage()->getHandle();
-		fluidDensityInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidSimulationOutputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidSimulationOutputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_NONE;
-		fluidSimulationOutputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidSimulationOutputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidSimulationOutputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidSimulationOutputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidSimulationOutputTextureImageMemoryBarrier.image = fluidSimulationOutputImageView->getImage()->getHandle();
-		fluidSimulationOutputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		std::array<VkImageMemoryBarrier2, 5> imageMemoryBarriers
-		{
-			fluidVelocityInputTextureImageMemoryBarrier,
-			fluidVelocityDivergenceInputTextureImageMemoryBarrier,
-			fluidPressureInputTextureImageMemoryBarrier,
-			fluidDensityInputTextureImageMemoryBarrier,
-			fluidSimulationOutputTextureImageMemoryBarrier
-		};
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 0u;
-		dependencyInfo.pMemoryBarriers = nullptr;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = to_u32(imageMemoryBarriers.size());
-		dependencyInfo.pImageMemoryBarriers = imageMemoryBarriers.data();
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
-	}
-
 	// Advance the simulation by the elapsed time, independant of the frame rate.
 	const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
 	const float deltaSeconds = std::chrono::duration<float>(now - lastFrameTime).count();
@@ -844,211 +695,103 @@ void FluidSimulation::computeFluidSimulation()
 	uint32_t fluidSimulationGridSize = to_u32_checked(fluidSimulationPushConstant.gridSize.x * fluidSimulationPushConstant.gridSize.y);
 	const uint32_t fluidWorkgroupCount = (fluidSimulationGridSize + m_workGroupSize - 1u) / m_workGroupSize;
 
-	// TODO: for both the advection and gaussian splat shaders, we can refactor to just have one of each shader with different descriptor sets instead
-	// First pass: Compute velocity advection
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipeline->getBindPoint(), pipelines.computeVelocityAdvection.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipeline->getBindPoint(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipeline->getBindPoint(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityAdvection.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
+	const VkCommandBuffer commandBuffer = frameData.commandBuffers[currentFrame][0]->getHandle();
 
-	// Ensures that compute shader has finished its writing before the transfer operation is done and ensures that it completes before any future compute operations
-	copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
+	// All images are written and read as storage/image descriptors in the GENERAL layout, and there are no image copies
+	// between passes, so order this frame's compute work after the previous frame's compute and presentation work
+	{
+		VkMemoryBarrier2 frameStartMemoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+		frameStartMemoryBarrier.pNext = nullptr;
+		frameStartMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		frameStartMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+		frameStartMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		frameStartMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+
+		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		dependencyInfo.pNext = nullptr;
+		dependencyInfo.dependencyFlags = 0u;
+		dependencyInfo.memoryBarrierCount = 1u;
+		dependencyInfo.pMemoryBarriers = &frameStartMemoryBarrier;
+		dependencyInfo.bufferMemoryBarrierCount = 0u;
+		dependencyInfo.pBufferMemoryBarriers = nullptr;
+		dependencyInfo.imageMemoryBarrierCount = 0u;
+		dependencyInfo.pImageMemoryBarriers = nullptr;
+
+		vkCmdPipelineBarrier2KHR(commandBuffer, &dependencyInfo);
+	}
+
+	// Each pass reads the current slot of every field it samples and writes the other slot of its target field, then
+	// flips that field's current slot so the result becomes the input of the following passes
+	auto dispatchFieldPass = [&](const PipelineData &pipelineData, size_t fieldIndex)
+	{
+		const VkPipelineBindPoint bindPoint = pipelineData.pipeline->getBindPoint();
+		const VkPipelineLayout pipelineLayout = pipelineData.pipelineState->getPipelineLayout().getHandle();
+		const VkDescriptorSet inputDescriptorSet = getCurrentFluidFieldInputDescriptorSet();
+		const VkDescriptorSet outputDescriptorSet = fluidFieldOutputDescriptorSets[fieldIndex][fluidFieldSlots[fieldIndex] ^ 1u]->getHandle();
+
+		vkCmdBindPipeline(commandBuffer, bindPoint, pipelineData.pipeline->getHandle());
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 0u, 1u, &inputDescriptorSet, 0u, nullptr);
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 1u, 1u, &outputDescriptorSet, 0u, nullptr);
+		vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
+		vkCmdDispatch(commandBuffer, fluidWorkgroupCount, 1u, 1u);
+		addComputeToComputeMemoryBarrier();
+		fluidFieldSlots[fieldIndex] ^= 1u;
+	};
+
+	// First pass: Compute velocity advection
+	dispatchFieldPass(pipelines.computeVelocityAdvection, velocityFieldIndex);
 
 	// Second pass: Compute density advection
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipeline->getBindPoint(), pipelines.computeDensityAdvection.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipeline->getBindPoint(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipeline->getBindPoint(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityAdvection.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-	copyFluidOutputTextureToInputTexture(fluidDensityInputImageView->getImage());
+	dispatchFieldPass(pipelines.computeDensityAdvection, densityFieldIndex);
 
 	// Third pass: Compute velocity and density gaussian splat from key input; if splatForce is 0, we don't have to run this pass
 	if (fluidSimulationPushConstant.splatForce != glm::vec3(0.0f))
 	{
-		vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipeline->getBindPoint(), pipelines.computeVelocityGaussianSplat.pipeline->getHandle());
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipeline->getBindPoint(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipeline->getBindPoint(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-		vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVelocityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-		copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
-
-		vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipeline->getBindPoint(), pipelines.computeDensityGaussianSplat.pipeline->getHandle());
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipeline->getBindPoint(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipeline->getBindPoint(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-		vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeDensityGaussianSplat.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-		copyFluidOutputTextureToInputTexture(fluidDensityInputImageView->getImage());
-
-
+		dispatchFieldPass(pipelines.computeVelocityGaussianSplat, velocityFieldIndex);
+		dispatchFieldPass(pipelines.computeDensityGaussianSplat, densityFieldIndex);
 		fluidSimulationPushConstant.splatForce = glm::vec3(0.0f); // Reset to zero; will be overriden by the inputController if it detects any mouse drags
 	}
 
 	// Projection steps: find divergence of velocity, solve the poisson pressure equation and then subtract the gradient of p from the intermediate velocity field
 	// Fourth pass: Compute divergence of velocity
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipeline->getBindPoint(), pipelines.computeFluidVelocityDivergence.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipeline->getBindPoint(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipeline->getBindPoint(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeFluidVelocityDivergence.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-	copyFluidOutputTextureToInputTexture(fluidVelocityDivergenceInputImageView->getImage());
+	dispatchFieldPass(pipelines.computeFluidVelocityDivergence, divergenceFieldIndex);
 
 	// Fifth pass: Compute Jacobi Iteration
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipeline->getHandle());
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
+	vkCmdBindPipeline(commandBuffer, pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipeline->getHandle());
+	vkCmdPushConstants(commandBuffer, pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
 
-	// Ping-pong between the pressure input image and the shared output image.
-	// The final result needs to be moved back into the pressure image, and only when the iteration count is odd.
+	// Ping-pong between the pressure field's two slots; the result stays in the current slot with no copying
 	const int jacobiIterations = std::clamp(jacobiIterationCount, minJacobiIterationCount, maxJacobiIterationCount);
 	for (int i = 0; i < jacobiIterations; ++i)
 	{
-		const bool writeToPressureImage = (i % 2) == 1;
-		const VkDescriptorSet inputDescriptorSet = writeToPressureImage ? jacobiInputFromOutputDescriptorSet->getHandle() : fluidSimulationInputDescriptorSet->getHandle();
-		const VkDescriptorSet outputDescriptorSet = writeToPressureImage ? jacobiOutputToPressureDescriptorSet->getHandle() : fluidSimulationOutputDescriptorSet->getHandle();
+		const VkPipelineBindPoint bindPoint = pipelines.computeJacobi.pipeline->getBindPoint();
+		const VkPipelineLayout pipelineLayout = pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle();
+		const VkDescriptorSet inputDescriptorSet = getCurrentFluidFieldInputDescriptorSet();
+		const VkDescriptorSet outputDescriptorSet = fluidFieldOutputDescriptorSets[pressureFieldIndex][fluidFieldSlots[pressureFieldIndex] ^ 1u]->getHandle();
 
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &inputDescriptorSet, 0u, nullptr);
-		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &outputDescriptorSet, 0u, nullptr);
-		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-		// Make this iteration's write visible to the next iteration's sampled read, and order the next read/write after it
-		VkMemoryBarrier2 jacobiMemoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
-		jacobiMemoryBarrier.pNext = nullptr;
-		jacobiMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		jacobiMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		jacobiMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		jacobiMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-
-		VkDependencyInfo jacobiDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		jacobiDependencyInfo.pNext = nullptr;
-		jacobiDependencyInfo.dependencyFlags = 0u;
-		jacobiDependencyInfo.memoryBarrierCount = 1u;
-		jacobiDependencyInfo.pMemoryBarriers = &jacobiMemoryBarrier;
-		jacobiDependencyInfo.bufferMemoryBarrierCount = 0u;
-		jacobiDependencyInfo.pBufferMemoryBarriers = nullptr;
-		jacobiDependencyInfo.imageMemoryBarrierCount = 0u;
-		jacobiDependencyInfo.pImageMemoryBarriers = nullptr;
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &jacobiDependencyInfo);
-	}
-
-	// Even iteration counts end with the result in the pressure image; odd counts leave it in the output image
-	if ((jacobiIterations % 2) == 1)
-	{
-		copyFluidOutputTextureToInputTexture(fluidPressureInputImageView->getImage());
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 0u, 1u, &inputDescriptorSet, 0u, nullptr);
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 1u, 1u, &outputDescriptorSet, 0u, nullptr);
+		vkCmdDispatch(commandBuffer, fluidWorkgroupCount, 1u, 1u);
+		addComputeToComputeMemoryBarrier();
+		fluidFieldSlots[pressureFieldIndex] ^= 1u;
 	}
 
 	// Sixth pass: Compute gradient and subtract it from velocity
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipeline->getBindPoint(), pipelines.computeGradientSubtraction.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipeline->getBindPoint(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipeline->getBindPoint(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeGradientSubtraction.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
+	dispatchFieldPass(pipelines.computeGradientSubtraction, velocityFieldIndex);
 
-	copyFluidOutputTextureToInputTexture(fluidVelocityInputImageView->getImage());
-
-	// Seventh pass: map the field selected by visualizationMode to the colour that gets displayed. Reads the
-	// same four input textures as the other passes, so it reuses the input descriptor set
-	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &visualizationOutputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
-	vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
-
-	// Release
-	if (m_graphicsQueue->getFamilyIndex() != m_computeQueue->getFamilyIndex())
+	// Seventh pass: map the field selected by visualizationMode to the colour that gets displayed
+	vkCmdBindPipeline(commandBuffer, pipelines.computeVisualization.pipeline->getBindPoint(), pipelines.computeVisualization.pipeline->getHandle());
 	{
-		LOGEANDABORT("Gotta verify this logic since we have assumed that computeQueue == graphicsQueue so far");
+		const VkPipelineBindPoint bindPoint = pipelines.computeVisualization.pipeline->getBindPoint();
+		const VkPipelineLayout pipelineLayout = pipelines.computeVisualization.pipelineState->getPipelineLayout().getHandle();
+		const VkDescriptorSet inputDescriptorSet = getCurrentFluidFieldInputDescriptorSet();
+		const VkDescriptorSet outputDescriptorSet = visualizationOutputDescriptorSet->getHandle();
 
-		// TODO this code has not been tested or verified; gotta check if the src and dst stage/access values are correct
-		VkImageSubresourceRange subresourceRange = {};
-		subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		subresourceRange.baseMipLevel = 0u;
-		subresourceRange.levelCount = 1u;
-		subresourceRange.baseArrayLayer = 0u;
-		subresourceRange.layerCount = 1u;
-
-		VkImageMemoryBarrier2 fluidVelocityInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidVelocityInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-		fluidVelocityInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		fluidVelocityInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidVelocityInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidVelocityInputTextureImageMemoryBarrier.image = fluidVelocityInputImageView->getImage()->getHandle();
-		fluidVelocityInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidVelocityDivergenceInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.image = fluidVelocityDivergenceInputImageView->getImage()->getHandle();
-		fluidVelocityDivergenceInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidPressureInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidPressureInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-		fluidPressureInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		fluidPressureInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidPressureInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidPressureInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidPressureInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidPressureInputTextureImageMemoryBarrier.image = fluidPressureInputImageView->getImage()->getHandle();
-		fluidPressureInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidDensityInputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidDensityInputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-		fluidDensityInputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		fluidDensityInputTextureImageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidDensityInputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidDensityInputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidDensityInputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidDensityInputTextureImageMemoryBarrier.image = fluidDensityInputImageView->getImage()->getHandle();
-		fluidDensityInputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		VkImageMemoryBarrier2 fluidSimulationOutputTextureImageMemoryBarrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
-		fluidSimulationOutputTextureImageMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-		fluidSimulationOutputTextureImageMemoryBarrier.dstAccessMask = VK_ACCESS_2_NONE;
-		fluidSimulationOutputTextureImageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		fluidSimulationOutputTextureImageMemoryBarrier.srcQueueFamilyIndex = m_computeQueue->getFamilyIndex();
-		fluidSimulationOutputTextureImageMemoryBarrier.dstQueueFamilyIndex = m_graphicsQueue->getFamilyIndex();
-		fluidSimulationOutputTextureImageMemoryBarrier.image = fluidSimulationOutputImageView->getImage()->getHandle();
-		fluidSimulationOutputTextureImageMemoryBarrier.subresourceRange = subresourceRange;
-
-		std::array<VkImageMemoryBarrier2, 5> imageMemoryBarriers
-		{
-			fluidVelocityInputTextureImageMemoryBarrier,
-				fluidVelocityDivergenceInputTextureImageMemoryBarrier,
-				fluidPressureInputTextureImageMemoryBarrier,
-				fluidDensityInputTextureImageMemoryBarrier,
-				fluidSimulationOutputTextureImageMemoryBarrier
-		};
-		VkDependencyInfo dependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
-		dependencyInfo.pNext = nullptr;
-		dependencyInfo.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-		dependencyInfo.memoryBarrierCount = 0u;
-		dependencyInfo.pMemoryBarriers = nullptr;
-		dependencyInfo.bufferMemoryBarrierCount = 0u;
-		dependencyInfo.pBufferMemoryBarriers = nullptr;
-		dependencyInfo.imageMemoryBarrierCount = to_u32(imageMemoryBarriers.size());
-		dependencyInfo.pImageMemoryBarriers = imageMemoryBarriers.data();
-
-		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &dependencyInfo);
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 0u, 1u, &inputDescriptorSet, 0u, nullptr);
+		vkCmdBindDescriptorSets(commandBuffer, bindPoint, pipelineLayout, 1u, 1u, &outputDescriptorSet, 0u, nullptr);
+		vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
+		vkCmdDispatch(commandBuffer, fluidWorkgroupCount, 1u, 1u);
+		addComputeToComputeMemoryBarrier();
 	}
 }
 
@@ -1856,48 +1599,38 @@ void FluidSimulation::copyBufferToBuffer(const Buffer &srcBuffer, const Buffer &
 // Initialize the fluid simulation buffers
 void FluidSimulation::initializeFluidSimulationResources()
 {
-	std::unique_ptr<Image> fluidVelocityInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-	VkFormat fluidVelocityInputImageFormat = fluidVelocityInputImage->getFormat();
-	fluidVelocityInputImageView = std::make_unique<ImageView>(std::move(fluidVelocityInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidVelocityInputImageFormat);
+	const uint32_t width = swapchain->getProperties().imageExtent.width;
+	const uint32_t height = swapchain->getProperties().imageExtent.height;
 
-	std::unique_ptr<Image> fluidVelocityDivergenceInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-	VkFormat fluidVelocityDivergenceInputImageFormat = fluidVelocityDivergenceInputImage->getFormat();
-	fluidVelocityDivergenceInputImageView = std::make_unique<ImageView>(std::move(fluidVelocityDivergenceInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidVelocityDivergenceInputImageFormat);
+	// Every field is both sampled and written as a storage image, and is double buffered so passes can ping-pong
+	const VkImageUsageFlags fieldImageUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+	const std::array<const char *, fluidFieldCount> fieldNames{ "velocity", "divergence", "pressure", "density" };
+	for (size_t fieldIndex = 0u; fieldIndex < fluidFieldCount; ++fieldIndex)
+	{
+		for (size_t slot = 0u; slot < fluidFieldImageViews[fieldIndex].size(); ++slot)
+		{
+			std::unique_ptr<Image> fieldImage = createTextureImageWithInitialValue(width, height, fieldImageUsageFlags);
+			VkFormat fieldImageFormat = fieldImage->getFormat();
+			fluidFieldImageViews[fieldIndex][slot] = std::make_unique<ImageView>(std::move(fieldImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fieldImageFormat);
+			ImageView &fieldImageView = *fluidFieldImageViews[fieldIndex][slot];
 
-	std::unique_ptr<Image> fluidPressureInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
-	VkFormat fluidPressureInputImageFormat = fluidPressureInputImage->getFormat();
-	fluidPressureInputImageView = std::make_unique<ImageView>(std::move(fluidPressureInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidPressureInputImageFormat);
-
-	std::unique_ptr<Image> fluidDensityInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-	VkFormat fluidDensityInputImageFormat = fluidDensityInputImage->getFormat();
-	fluidDensityInputImageView = std::make_unique<ImageView>(std::move(fluidDensityInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidDensityInputImageFormat);
-
-	// TODO: the VK_IMAGE_USAGE_TRANSFER_DST_BIT flag is required since in createTextureImage, there is code to 0 initialize we should do the initialization in a shader and remove this flag eventually
-	std::unique_ptr<Image> fluidSimulationOutputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-	VkFormat fluidSimulationOutputImageFormat = fluidSimulationOutputImage->getFormat();
-	fluidSimulationOutputImageView = std::make_unique<ImageView>(std::move(fluidSimulationOutputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidSimulationOutputImageFormat);
+			const std::string fieldName = std::string("fluid ") + fieldNames[fieldIndex] + " field slot " + std::to_string(slot);
+			setDebugUtilsObjectName(device->getHandle(), fieldImageView.getImage()->getHandle(), fieldName + " image");
+			setDebugUtilsObjectName(device->getHandle(), fieldImageView.getHandle(), fieldName + " imageView");
+		}
+	}
 
 	// The visualization output is written by the visualization compute pass, then receives the ImGui overlay
 	// through a render pass and is finally blitted to the swapchain
-	std::unique_ptr<Image> visualizationOutputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+	std::unique_ptr<Image> visualizationOutputImage = createTextureImageWithInitialValue(width, height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
 	VkFormat visualizationOutputImageFormat = visualizationOutputImage->getFormat();
 	visualizationOutputImageView = std::make_unique<ImageView>(std::move(visualizationOutputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, visualizationOutputImageFormat);
 
-	setDebugUtilsObjectName(device->getHandle(), fluidVelocityInputImageView->getImage()->getHandle(), "fluidVelocityInputImageView image");
-	setDebugUtilsObjectName(device->getHandle(), fluidVelocityInputImageView->getHandle(), "fluidVelocityInputImageView imageView");
-	setDebugUtilsObjectName(device->getHandle(), fluidVelocityDivergenceInputImageView->getImage()->getHandle(), "fluidVelocityDivergenceInputImageView image");
-	setDebugUtilsObjectName(device->getHandle(), fluidVelocityDivergenceInputImageView->getHandle(), "fluidVelocityDivergenceInputImageView imageView");
-	setDebugUtilsObjectName(device->getHandle(), fluidPressureInputImageView->getImage()->getHandle(), "fluidPressureInputImageView image");
-	setDebugUtilsObjectName(device->getHandle(), fluidPressureInputImageView->getHandle(), "fluidPressureInputImageView imageView");
-	setDebugUtilsObjectName(device->getHandle(), fluidDensityInputImageView->getImage()->getHandle(), "fluidDensityInputImageView image");
-	setDebugUtilsObjectName(device->getHandle(), fluidDensityInputImageView->getHandle(), "fluidDensityInputImageView imageView");
-	setDebugUtilsObjectName(device->getHandle(), fluidSimulationOutputImageView->getImage()->getHandle(), "fluidSimulationOutputImageView image");
-	setDebugUtilsObjectName(device->getHandle(), fluidSimulationOutputImageView->getHandle(), "fluidSimulationOutputImageView imageView");
 	setDebugUtilsObjectName(device->getHandle(), visualizationOutputImageView->getImage()->getHandle(), "visualizationOutputImageView image");
 	setDebugUtilsObjectName(device->getHandle(), visualizationOutputImageView->getHandle(), "visualizationOutputImageView imageView");
 
 	// Initialize fluidSimulationPushConstant data
-	fluidSimulationPushConstant.gridSize = glm::vec2(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height);
+	fluidSimulationPushConstant.gridSize = glm::vec2(width, height);
 }
 
 void FluidSimulation::createDescriptorPool()
@@ -1909,9 +1642,9 @@ void FluidSimulation::createDescriptorPool()
 	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	poolSizes[1].descriptorCount = 10u;
 	poolSizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	poolSizes[2].descriptorCount = 10u;
+	poolSizes[2].descriptorCount = 16u;
 	poolSizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	poolSizes[3].descriptorCount = 10u;
+	poolSizes[3].descriptorCount = 80u;
 
 
 	uint32_t maxSets = 40u; // we are allocating more space than currenly used
@@ -1941,75 +1674,68 @@ void FluidSimulation::createTextureSampler()
 }
 
 
+
 void FluidSimulation::createDescriptorSets()
 {
-	// Fluid Simulation Input Descriptor Set
-	VkDescriptorSetAllocateInfo fluidSimulationInputDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	fluidSimulationInputDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	fluidSimulationInputDescriptorSetAllocateInfo.descriptorSetCount = 1;
-	fluidSimulationInputDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationInputDescriptorSetLayout->getHandle();
-	fluidSimulationInputDescriptorSet = std::make_unique<DescriptorSet>(*device, fluidSimulationInputDescriptorSetAllocateInfo);
-	setDebugUtilsObjectName(device->getHandle(), fluidSimulationInputDescriptorSet->getHandle(), "fluidSimulationInputDescriptorSet");
+	// Input descriptor sets: one per combination of current field slots, indexed by the slot bitmask
+	for (uint32_t slotMask = 0u; slotMask < fluidFieldInputDescriptorSets.size(); ++slotMask)
+	{
+		VkDescriptorSetAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		allocateInfo.descriptorPool = descriptorPool->getHandle();
+		allocateInfo.descriptorSetCount = 1u;
+		allocateInfo.pSetLayouts = &fluidSimulationInputDescriptorSetLayout->getHandle();
+		fluidFieldInputDescriptorSets[slotMask] = std::make_unique<DescriptorSet>(*device, allocateInfo);
+		setDebugUtilsObjectName(device->getHandle(), fluidFieldInputDescriptorSets[slotMask]->getHandle(), "fluidFieldInputDescriptorSet slotMask " + std::to_string(slotMask));
 
-	// Binding 0 is the fluid velocity input texture
-	VkDescriptorImageInfo fluidVelocityInputTextureInfo{};
-	fluidVelocityInputTextureInfo.sampler = textureSampler->getHandle();
-	fluidVelocityInputTextureInfo.imageView = fluidVelocityInputImageView->getHandle();
-	fluidVelocityInputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	// Binding 1 is the fluid velocity divergence input texture
-	VkDescriptorImageInfo fluidVelocityDivergenceInputTextureInfo{};
-	fluidVelocityDivergenceInputTextureInfo.sampler = textureSampler->getHandle();
-	fluidVelocityDivergenceInputTextureInfo.imageView = fluidVelocityDivergenceInputImageView->getHandle();
-	fluidVelocityDivergenceInputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	// Binding 2 is the fluid pressure input texture
-	VkDescriptorImageInfo fluidPressureInputTextureInfo{};
-	fluidPressureInputTextureInfo.sampler = textureSampler->getHandle();
-	fluidPressureInputTextureInfo.imageView = fluidPressureInputImageView->getHandle();
-	fluidPressureInputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	// Binding 3 is the fluid density input texture
-	VkDescriptorImageInfo fluidDensityInputTextureInfo{};
-	fluidDensityInputTextureInfo.sampler = textureSampler->getHandle();
-	fluidDensityInputTextureInfo.imageView = fluidDensityInputImageView->getHandle();
-	fluidDensityInputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 4> fluidSimulationInputTextureInfos{ fluidVelocityInputTextureInfo, fluidVelocityDivergenceInputTextureInfo, fluidPressureInputTextureInfo, fluidDensityInputTextureInfo };
+		std::array<VkDescriptorImageInfo, fluidFieldCount> fieldTextureInfos{};
+		for (size_t fieldIndex = 0u; fieldIndex < fluidFieldCount; ++fieldIndex)
+		{
+			const uint32_t slot = (slotMask >> fieldIndex) & 1u;
+			fieldTextureInfos[fieldIndex].sampler = textureSampler->getHandle();
+			fieldTextureInfos[fieldIndex].imageView = fluidFieldImageViews[fieldIndex][slot]->getHandle();
+			fieldTextureInfos[fieldIndex].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		}
 
-	VkWriteDescriptorSet writeFluidSimulationInputDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeFluidSimulationInputDescriptorSet.dstSet = fluidSimulationInputDescriptorSet->getHandle();
-	writeFluidSimulationInputDescriptorSet.dstBinding = 0;
-	writeFluidSimulationInputDescriptorSet.dstArrayElement = 0;
-	writeFluidSimulationInputDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writeFluidSimulationInputDescriptorSet.descriptorCount = to_u32(fluidSimulationInputTextureInfos.size());
-	writeFluidSimulationInputDescriptorSet.pImageInfo = fluidSimulationInputTextureInfos.data();
-	writeFluidSimulationInputDescriptorSet.pBufferInfo = nullptr;
-	writeFluidSimulationInputDescriptorSet.pTexelBufferView = nullptr;
+		VkWriteDescriptorSet writeDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		writeDescriptorSet.dstSet = fluidFieldInputDescriptorSets[slotMask]->getHandle();
+		writeDescriptorSet.dstBinding = 0u;
+		writeDescriptorSet.dstArrayElement = 0u;
+		writeDescriptorSet.descriptorCount = to_u32(fieldTextureInfos.size());
+		writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writeDescriptorSet.pImageInfo = fieldTextureInfos.data();
+		vkUpdateDescriptorSets(device->getHandle(), 1u, &writeDescriptorSet, 0u, nullptr);
+	}
 
-	// Fluid Simulation Output Descriptor Set
-	VkDescriptorSetAllocateInfo fluidSimulationOutputDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	fluidSimulationOutputDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	fluidSimulationOutputDescriptorSetAllocateInfo.descriptorSetCount = 1u;
-	fluidSimulationOutputDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationOutputDescriptorSetLayout->getHandle();
-	fluidSimulationOutputDescriptorSet = std::make_unique<DescriptorSet>(*device, fluidSimulationOutputDescriptorSetAllocateInfo);
-	setDebugUtilsObjectName(device->getHandle(), fluidSimulationOutputDescriptorSet->getHandle(), "fluidSimulationOutputDescriptorSet");
+	// Storage output descriptor set for each field slot
+	for (size_t fieldIndex = 0u; fieldIndex < fluidFieldCount; ++fieldIndex)
+	{
+		for (size_t slot = 0u; slot < fluidFieldOutputDescriptorSets[fieldIndex].size(); ++slot)
+		{
+			VkDescriptorSetAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+			allocateInfo.descriptorPool = descriptorPool->getHandle();
+			allocateInfo.descriptorSetCount = 1u;
+			allocateInfo.pSetLayouts = &fluidSimulationOutputDescriptorSetLayout->getHandle();
+			fluidFieldOutputDescriptorSets[fieldIndex][slot] = std::make_unique<DescriptorSet>(*device, allocateInfo);
+			setDebugUtilsObjectName(device->getHandle(), fluidFieldOutputDescriptorSets[fieldIndex][slot]->getHandle(), "fluidFieldOutputDescriptorSet field " + std::to_string(fieldIndex) + " slot " + std::to_string(slot));
 
-	// Binding 0 is the fluid velocity output texture
-	VkDescriptorImageInfo fluidSimulationOutputTextureInfo{};
-	fluidSimulationOutputTextureInfo.sampler = VK_NULL_HANDLE;
-	fluidSimulationOutputTextureInfo.imageView = fluidSimulationOutputImageView->getHandle();
-	fluidSimulationOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 1> fluidSimulationOutputTextureInfos{ fluidSimulationOutputTextureInfo };
+			VkDescriptorImageInfo textureInfo{};
+			textureInfo.sampler = VK_NULL_HANDLE;
+			textureInfo.imageView = fluidFieldImageViews[fieldIndex][slot]->getHandle();
+			textureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-	VkWriteDescriptorSet writeFluidSimulationOutputDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeFluidSimulationOutputDescriptorSet.dstSet = fluidSimulationOutputDescriptorSet->getHandle();
-	writeFluidSimulationOutputDescriptorSet.dstBinding = 0;
-	writeFluidSimulationOutputDescriptorSet.dstArrayElement = 0;
-	writeFluidSimulationOutputDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	writeFluidSimulationOutputDescriptorSet.descriptorCount = to_u32(fluidSimulationOutputTextureInfos.size());
-	writeFluidSimulationOutputDescriptorSet.pImageInfo = fluidSimulationOutputTextureInfos.data();
-	writeFluidSimulationOutputDescriptorSet.pBufferInfo = nullptr;
-	writeFluidSimulationOutputDescriptorSet.pTexelBufferView = nullptr;
+			VkWriteDescriptorSet writeDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+			writeDescriptorSet.dstSet = fluidFieldOutputDescriptorSets[fieldIndex][slot]->getHandle();
+			writeDescriptorSet.dstBinding = 0u;
+			writeDescriptorSet.dstArrayElement = 0u;
+			writeDescriptorSet.descriptorCount = 1u;
+			writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			writeDescriptorSet.pImageInfo = &textureInfo;
+			vkUpdateDescriptorSets(device->getHandle(), 1u, &writeDescriptorSet, 0u, nullptr);
+		}
+	}
 
-	// Visualization Output Descriptor Set; same layout as the simulation output set, pointing at the image that is displayed
-	VkDescriptorSetAllocateInfo visualizationOutputDescriptorSetAllocateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	// Visualization Output Descriptor Set; same layout as the field output sets, pointing at the image that is displayed
+	VkDescriptorSetAllocateInfo visualizationOutputDescriptorSetAllocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	visualizationOutputDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
 	visualizationOutputDescriptorSetAllocateInfo.descriptorSetCount = 1u;
 	visualizationOutputDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationOutputDescriptorSetLayout->getHandle();
@@ -2020,71 +1746,15 @@ void FluidSimulation::createDescriptorSets()
 	visualizationOutputTextureInfo.sampler = VK_NULL_HANDLE;
 	visualizationOutputTextureInfo.imageView = visualizationOutputImageView->getHandle();
 	visualizationOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 1> visualizationOutputTextureInfos{ visualizationOutputTextureInfo };
 
 	VkWriteDescriptorSet writeVisualizationOutputDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 	writeVisualizationOutputDescriptorSet.dstSet = visualizationOutputDescriptorSet->getHandle();
-	writeVisualizationOutputDescriptorSet.dstBinding = 0;
-	writeVisualizationOutputDescriptorSet.dstArrayElement = 0;
+	writeVisualizationOutputDescriptorSet.dstBinding = 0u;
+	writeVisualizationOutputDescriptorSet.dstArrayElement = 0u;
+	writeVisualizationOutputDescriptorSet.descriptorCount = 1u;
 	writeVisualizationOutputDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	writeVisualizationOutputDescriptorSet.descriptorCount = to_u32(visualizationOutputTextureInfos.size());
-	writeVisualizationOutputDescriptorSet.pImageInfo = visualizationOutputTextureInfos.data();
-	writeVisualizationOutputDescriptorSet.pBufferInfo = nullptr;
-	writeVisualizationOutputDescriptorSet.pTexelBufferView = nullptr;
-
-	// Jacobi ping-pong input set: same as the simulation input set, but pressure (binding 2) samples the shared output image
-	VkDescriptorSetAllocateInfo jacobiInputFromOutputDescriptorSetAllocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	jacobiInputFromOutputDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	jacobiInputFromOutputDescriptorSetAllocateInfo.descriptorSetCount = 1u;
-	jacobiInputFromOutputDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationInputDescriptorSetLayout->getHandle();
-	jacobiInputFromOutputDescriptorSet = std::make_unique<DescriptorSet>(*device, jacobiInputFromOutputDescriptorSetAllocateInfo);
-	setDebugUtilsObjectName(device->getHandle(), jacobiInputFromOutputDescriptorSet->getHandle(), "jacobiInputFromOutputDescriptorSet");
-
-	VkDescriptorImageInfo jacobiSampledOutputTextureInfo{};
-	jacobiSampledOutputTextureInfo.sampler = textureSampler->getHandle();
-	jacobiSampledOutputTextureInfo.imageView = fluidSimulationOutputImageView->getHandle();
-	jacobiSampledOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 4> jacobiInputFromOutputTextureInfos{ fluidVelocityInputTextureInfo, fluidVelocityDivergenceInputTextureInfo, jacobiSampledOutputTextureInfo, fluidDensityInputTextureInfo };
-
-	VkWriteDescriptorSet writeJacobiInputFromOutputDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeJacobiInputFromOutputDescriptorSet.dstSet = jacobiInputFromOutputDescriptorSet->getHandle();
-	writeJacobiInputFromOutputDescriptorSet.dstBinding = 0u;
-	writeJacobiInputFromOutputDescriptorSet.dstArrayElement = 0u;
-	writeJacobiInputFromOutputDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writeJacobiInputFromOutputDescriptorSet.descriptorCount = to_u32(jacobiInputFromOutputTextureInfos.size());
-	writeJacobiInputFromOutputDescriptorSet.pImageInfo = jacobiInputFromOutputTextureInfos.data();
-
-	// Jacobi ping-pong output set: same as the simulation output set, but it writes the pressure input image instead
-	VkDescriptorSetAllocateInfo jacobiOutputToPressureDescriptorSetAllocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	jacobiOutputToPressureDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
-	jacobiOutputToPressureDescriptorSetAllocateInfo.descriptorSetCount = 1u;
-	jacobiOutputToPressureDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationOutputDescriptorSetLayout->getHandle();
-	jacobiOutputToPressureDescriptorSet = std::make_unique<DescriptorSet>(*device, jacobiOutputToPressureDescriptorSetAllocateInfo);
-	setDebugUtilsObjectName(device->getHandle(), jacobiOutputToPressureDescriptorSet->getHandle(), "jacobiOutputToPressureDescriptorSet");
-
-	VkDescriptorImageInfo fluidPressureOutputTextureInfo{};
-	fluidPressureOutputTextureInfo.sampler = VK_NULL_HANDLE;
-	fluidPressureOutputTextureInfo.imageView = fluidPressureInputImageView->getHandle();
-	fluidPressureOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	std::array<VkDescriptorImageInfo, 1> jacobiOutputToPressureTextureInfos{ fluidPressureOutputTextureInfo };
-
-	VkWriteDescriptorSet writeJacobiOutputToPressureDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	writeJacobiOutputToPressureDescriptorSet.dstSet = jacobiOutputToPressureDescriptorSet->getHandle();
-	writeJacobiOutputToPressureDescriptorSet.dstBinding = 0u;
-	writeJacobiOutputToPressureDescriptorSet.dstArrayElement = 0u;
-	writeJacobiOutputToPressureDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	writeJacobiOutputToPressureDescriptorSet.descriptorCount = to_u32(jacobiOutputToPressureTextureInfos.size());
-	writeJacobiOutputToPressureDescriptorSet.pImageInfo = jacobiOutputToPressureTextureInfos.data();
-
-	std::array<VkWriteDescriptorSet, 5> writeDescriptorSets
-	{
-		writeFluidSimulationInputDescriptorSet,
-		writeFluidSimulationOutputDescriptorSet,
-		writeVisualizationOutputDescriptorSet,
-		writeJacobiInputFromOutputDescriptorSet,
-		writeJacobiOutputToPressureDescriptorSet
-	};
-	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
+	writeVisualizationOutputDescriptorSet.pImageInfo = &visualizationOutputTextureInfo;
+	vkUpdateDescriptorSets(device->getHandle(), 1u, &writeVisualizationOutputDescriptorSet, 0u, nullptr);
 }
 
 void FluidSimulation::createSemaphoreAndFencePools()

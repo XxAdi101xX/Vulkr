@@ -36,6 +36,7 @@ https://user-images.githubusercontent.com/18451835/173991616-5825f922-1a45-4556-
 ### `fluid_simulation` — 2D GPU fluid
 - Velocity and density advection, a gaussian splat on mouse click + drag, and a projection step that solves the poisson pressure equation and subtracts the gradient of the pressure from the velocity field; implemented using the techniques mentioned in [Mark Harris' "Fluid Dynamics Simulation on the GPU" GPU Gems article](https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu)
 - Field visualization modes with an imgui overlay to display velocity direction/magnitude, pressure field, diveregence and curl
+- The pressure solve currently uses warm-started Jacobi on double-buffered textures; since Jacobi converges slowly on smooth pressure error (iteration count scales with grid size squared), the next optimization would be replacing it with a faster-converging red-black Gauss-Seidel/SOR or multigrid solver
 
 ### Shared engine (`src/`)
 - Vulkan 1.4 through volk, with core synchronization2 and VMA for memory allocation
