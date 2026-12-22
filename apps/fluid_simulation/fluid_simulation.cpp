@@ -1540,7 +1540,7 @@ void FluidSimulation::drawImGuiInterface()
 	ImGui::TextUnformatted("Simulation");
 	ImGui::SliderFloat("Velocity retention per step", &fluidSimulationPushConstant.velocityRetentionPerStep, 0.90f, 1.0f, "%.4f");
 	ImGui::SliderFloat("Density retention per step", &fluidSimulationPushConstant.densityRetentionPerStep, 0.90f, 1.0f, "%.4f");
-	ImGui::SliderInt("Jacobi iterations", &jacobiIterationCount, 1, 100);
+	ImGui::SliderInt("Jacobi iterations", &jacobiIterationCount, 1, 300);
 	ImGui::SliderFloat("Splat radius", &fluidSimulationPushConstant.splatRadius, 0.1f, 2.0f, "%.2f");
 	ImGui::SliderFloat("Splat gain", &fluidSimulationPushConstant.splatGain, 0.02f, 2.0f, "%.2f");
 	ImGui::SliderFloat("Splat force scale", &splatForceScale, 0.1f, 5.0f, "%.2f");

@@ -207,7 +207,7 @@ private:
 	FluidVisualizationMode visualizationMode{ FluidVisualizationMode::Smoke };
 
 	// Tunables exposed in the overlay; the rest live in fluidSimulationPushConstant
-	int jacobiIterationCount{ 40 };
+	int jacobiIterationCount{ 150 };
 	float splatForceScale{ 1.0f };
 
 	struct RenderPassData
