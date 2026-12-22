@@ -210,7 +210,9 @@ private:
 	FluidVisualizationMode visualizationMode{ FluidVisualizationMode::Smoke };
 
 	// Tunables exposed in the overlay; the rest live in fluidSimulationPushConstant
-	int jacobiIterationCount{ 150 };
+	static constexpr int minJacobiIterationCount{ 1 };
+	static constexpr int maxJacobiIterationCount{ 400 };
+	int jacobiIterationCount{ 250 };
 	float splatForceScale{ 1.0f };
 
 	struct RenderPassData
@@ -236,6 +238,7 @@ private:
 	// Subroutines
 	void computeFluidSimulation();
 	void copyFluidOutputTextureToInputTexture(const Image *imageToCopyTo);
+	glm::vec2 cursorPositionToGridPosition(double cursorX, double cursorY) const;
 	void cleanupSwapchain();
 	void createInstance();
 	void createSurface();

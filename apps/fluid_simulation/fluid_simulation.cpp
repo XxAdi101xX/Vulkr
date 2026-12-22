@@ -553,6 +553,23 @@ void FluidSimulation::recreateSwapchain()
 	LOGEANDABORT("Swapchain recreation is not supported");
 }
 
+glm::vec2 FluidSimulation::cursorPositionToGridPosition(double cursorX, double cursorY) const
+{
+	// GLFW reports cursor positions in window coordinates, while the simulation grid matches the framebuffer pixels
+	GLFWwindow *window = platform.getWindow().getHandle();
+	int windowWidth{ 0 }, windowHeight{ 0 }, framebufferWidth{ 0 }, framebufferHeight{ 0 };
+	glfwGetWindowSize(window, &windowWidth, &windowHeight);
+	glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+	if (windowWidth <= 0 || windowHeight <= 0)
+	{
+		return glm::vec2(static_cast<float>(cursorX), static_cast<float>(cursorY));
+	}
+
+	const float scaleX = static_cast<float>(framebufferWidth) / static_cast<float>(windowWidth);
+	const float scaleY = static_cast<float>(framebufferHeight) / static_cast<float>(windowHeight);
+	return glm::vec2(static_cast<float>(cursorX) * scaleX, static_cast<float>(cursorY) * scaleY);
+}
+
 void FluidSimulation::handleInputEvents(const InputEvent &inputEvent)
 {
 	// The overlay is drawn into the same framebuffer as the fluid, so input that is meant for the UI must not
@@ -575,15 +592,17 @@ void FluidSimulation::handleInputEvents(const InputEvent &inputEvent)
 			LOGEANDABORT("Unknown mouse action encountered");
 		}
 
+		const glm::vec2 cursorPosition = cursorPositionToGridPosition(mouseInputEvent.getPositionX(), mouseInputEvent.getPositionY());
+
 		if (mouseInputEvent.getInput() == MouseInput::None)
 		{
 			// User is holding down left click and moving
 			if (activeMouseInput == MouseInput::Left)
 			{
-				fluidSimulationPushConstant.splatForce = glm::vec3(mouseInputEvent.getPositionX() - lastMousePosition.x, mouseInputEvent.getPositionY() - lastMousePosition.y, 0.0f) * splatForceScale;
-				fluidSimulationPushConstant.splatPosition = glm::vec2(mouseInputEvent.getPositionX(), mouseInputEvent.getPositionY());
-				lastMousePosition.x = static_cast<float>(mouseInputEvent.getPositionX());
-				lastMousePosition.y = static_cast<float>(mouseInputEvent.getPositionY());
+				// Multiple move events can arrive between frames, so accumulate their deltas instead of overwriting
+				fluidSimulationPushConstant.splatForce += glm::vec3(cursorPosition - lastMousePosition, 0.0f) * splatForceScale;
+				fluidSimulationPushConstant.splatPosition = cursorPosition;
+				lastMousePosition = cursorPosition;
 			}
 		}
 		else if (mouseInputEvent.getInput() == MouseInput::Left)
@@ -591,7 +610,7 @@ void FluidSimulation::handleInputEvents(const InputEvent &inputEvent)
 			if (mouseInputEvent.getAction() == MouseAction::Click)
 			{
 				activeMouseInput = mouseInputEvent.getInput();
-				lastMousePosition = glm::vec2(mouseInputEvent.getPositionX(), mouseInputEvent.getPositionY());
+				lastMousePosition = cursorPosition;
 			}
 			else if (mouseInputEvent.getAction() == MouseAction::Release)
 			{
@@ -609,9 +628,16 @@ void FluidSimulation::handleFocusChange(bool isFocused)
 {
 	Application::handleFocusChange(isFocused);
 
-	if (!isFocused && cameraController)
+	if (!isFocused)
 	{
-		cameraController->resetInput();
+		if (cameraController)
+		{
+			cameraController->resetInput();
+		}
+
+		// The mouse release event can be lost while unfocused, so clear the drag state and any pending splat
+		activeMouseInput = MouseInput::None;
+		fluidSimulationPushConstant.splatForce = glm::vec3(0.0f);
 	}
 }
 
@@ -877,7 +903,8 @@ void FluidSimulation::computeFluidSimulation()
 
 	// Ping-pong between the pressure input image and the shared output image.
 	// The final result needs to be moved back into the pressure image, and only when the iteration count is odd.
-	for (int i = 0; i < jacobiIterationCount; ++i)
+	const int jacobiIterations = std::clamp(jacobiIterationCount, minJacobiIterationCount, maxJacobiIterationCount);
+	for (int i = 0; i < jacobiIterations; ++i)
 	{
 		const bool writeToPressureImage = (i % 2) == 1;
 		const VkDescriptorSet inputDescriptorSet = writeToPressureImage ? jacobiInputFromOutputDescriptorSet->getHandle() : fluidSimulationInputDescriptorSet->getHandle();
@@ -909,7 +936,7 @@ void FluidSimulation::computeFluidSimulation()
 	}
 
 	// Even iteration counts end with the result in the pressure image; odd counts leave it in the output image
-	if ((jacobiIterationCount % 2) == 1)
+	if ((jacobiIterations % 2) == 1)
 	{
 		copyFluidOutputTextureToInputTexture(fluidPressureInputImageView->getImage());
 	}
@@ -1573,7 +1600,7 @@ void FluidSimulation::drawImGuiInterface()
 	ImGui::TextUnformatted("Simulation");
 	ImGui::SliderFloat("Velocity retention per step", &fluidSimulationPushConstant.velocityRetentionPerStep, 0.90f, 1.0f, "%.4f");
 	ImGui::SliderFloat("Density retention per step", &fluidSimulationPushConstant.densityRetentionPerStep, 0.90f, 1.0f, "%.4f");
-	ImGui::SliderInt("Jacobi iterations", &jacobiIterationCount, 1, 300);
+	ImGui::SliderInt("Jacobi iterations", &jacobiIterationCount, minJacobiIterationCount, maxJacobiIterationCount, "%d", ImGuiSliderFlags_AlwaysClamp);
 	ImGui::SliderFloat("Splat radius", &fluidSimulationPushConstant.splatRadius, 0.1f, 2.0f, "%.2f");
 	ImGui::SliderFloat("Splat gain", &fluidSimulationPushConstant.splatGain, 0.02f, 2.0f, "%.2f");
 	ImGui::SliderFloat("Splat force scale", &splatForceScale, 0.1f, 5.0f, "%.2f");
@@ -1668,8 +1695,8 @@ std::unique_ptr<Image> FluidSimulation::createTextureImageWithInitialValue(uint3
 	// Initialize the texture with the initial values
 	const float initalValue = 0.0f;
 
-	std::vector<float> initialTextureData(imageSize, initalValue);
-	stagingBuffer->update(initialTextureData.data(), initialTextureData.size(), 0u);
+	std::vector<float> initialTextureData(static_cast<size_t>(imageSize / sizeof(float)), initalValue);
+	stagingBuffer->update(initialTextureData.data(), imageSize, 0u);
 
 	// Create the texture image
 	VkExtent3D extent{ texWidth, texHeight, 1u };
