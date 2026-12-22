@@ -889,10 +889,8 @@ void MainApp::RenderPassData::reset()
 
 void MainApp::handleInputEvents(const InputEvent &inputEvent)
 {
-	ImGuiIO &io = ImGui::GetIO();
-	if (io.WantCaptureMouse) return;
-
-	cameraController->handleInputEvents(inputEvent);
+	const ImGuiIO &io = ImGui::GetIO();
+	cameraController->handleInputEvents(inputEvent, io.WantCaptureMouse, io.WantCaptureKeyboard);
 }
 
 void MainApp::handleFocusChange(bool isFocused)

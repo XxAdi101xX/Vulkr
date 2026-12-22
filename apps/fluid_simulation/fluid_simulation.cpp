@@ -582,15 +582,21 @@ glm::vec2 FluidSimulation::cursorPositionToGridPosition(double cursorX, double c
 void FluidSimulation::handleInputEvents(const InputEvent &inputEvent)
 {
 	// The overlay is drawn into the same framebuffer as the fluid, so input that is meant for the UI must not
-	// also drive the camera or the splat
-	ImGuiIO &io = ImGui::GetIO();
-	if ((inputEvent.getEventSource() == EventSource::Mouse && io.WantCaptureMouse) ||
-		(inputEvent.getEventSource() == EventSource::Keyboard && io.WantCaptureKeyboard))
+	// also drive the camera or the splat. Releases still have to be delivered so a press that started before the
+	// overlay took capture cannot leave the camera or splat latched.
+	const ImGuiIO &io = ImGui::GetIO();
+	const bool isMouseEvent = inputEvent.getEventSource() == EventSource::Mouse;
+	const bool isKeyboardEvent = inputEvent.getEventSource() == EventSource::Keyboard;
+	const bool isRelease =
+		(isMouseEvent && static_cast<const MouseInputEvent &>(inputEvent).getAction() == MouseAction::Release) ||
+		(isKeyboardEvent && static_cast<const KeyInputEvent &>(inputEvent).getAction() == KeyAction::Release);
+
+	if (!isRelease && ((isMouseEvent && io.WantCaptureMouse) || (isKeyboardEvent && io.WantCaptureKeyboard)))
 	{
 		return;
 	}
 
-	cameraController->handleInputEvents(inputEvent);
+	cameraController->handleInputEvents(inputEvent, io.WantCaptureMouse, io.WantCaptureKeyboard);
 
 	if (inputEvent.getEventSource() == EventSource::Mouse)
 	{

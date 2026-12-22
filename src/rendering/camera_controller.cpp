@@ -141,7 +141,7 @@ void CameraController::updateKeyboardMovement(const float deltaTime)
 	camera->setView(position + offset, center + offset, camera->getUp());
 }
 
-void CameraController::handleInputEvents(const InputEvent &inputEvent)
+void CameraController::handleInputEvents(const InputEvent &inputEvent, const bool uiCapturesMouse, const bool uiCapturesKeyboard)
 {
 	if (inputEvent.getEventSource() == EventSource::Keyboard)
 	{
@@ -150,6 +150,13 @@ void CameraController::handleInputEvents(const InputEvent &inputEvent)
 		if (keyInputEvent.getAction() == KeyAction::Unknown)
 		{
 			LOGEANDABORT("Unknown key action encountered");
+		}
+
+		// Presses can be suppressed by an overlay, but a release that arrives while the overlay has capture must
+		// still clear the latched key state
+		if (uiCapturesKeyboard && keyInputEvent.getAction() != KeyAction::Release)
+		{
+			return;
 		}
 
 		// Keys track their held state; movement itself is integrated once per frame in update() so that it is smooth and
@@ -201,6 +208,12 @@ void CameraController::handleInputEvents(const InputEvent &inputEvent)
 		if (mouseInputEvent.getAction() == MouseAction::Unknown)
 		{
 			LOGEANDABORT("Unknown mouse action encountered");
+		}
+
+		// Same as keys: a mouse button released over an overlay must still end the drag/orbit it started
+		if (uiCapturesMouse && mouseInputEvent.getAction() != MouseAction::Release)
+		{
+			return;
 		}
 
 		if (mouseInputEvent.getInput() == MouseInput::None)

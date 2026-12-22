@@ -44,7 +44,10 @@ public:
 
 	std::shared_ptr<Camera> getCamera() const;
 
-	void handleInputEvents(const InputEvent &inputEvent);
+	/* Advance and latch camera input. uiCapturesMouse and uiCapturesKeyboard suppress presses, motion and scroll
+	   while an overlay owns input, but releases are always applied so a key or button latched before capture began
+	   cannot stay stuck until it is pressed again. */
+	void handleInputEvents(const InputEvent &inputEvent, bool uiCapturesMouse = false, bool uiCapturesKeyboard = false);
 
 	/* Advance held keyboard input; call once per frame with the frame delta time in seconds */
 	void update(const float deltaTime);
