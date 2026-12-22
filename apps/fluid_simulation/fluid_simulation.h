@@ -185,6 +185,9 @@ private:
 	std::unique_ptr<DescriptorSet> fluidSimulationInputDescriptorSet;
 	std::unique_ptr<DescriptorSet> fluidSimulationOutputDescriptorSet;
 	std::unique_ptr<DescriptorSet> visualizationOutputDescriptorSet;
+	// Jacobi ping-pong sets: read the pressure image written by the previous iteration (the shared output image) and write the pressure input image, respectively
+	std::unique_ptr<DescriptorSet> jacobiInputFromOutputDescriptorSet;
+	std::unique_ptr<DescriptorSet> jacobiOutputToPressureDescriptorSet;
 
 	size_t currentFrame{ 0 };
 

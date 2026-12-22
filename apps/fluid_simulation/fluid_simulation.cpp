@@ -109,6 +109,8 @@ void FluidSimulation::cleanupSwapchain()
 	fluidSimulationInputDescriptorSet.reset();
 	fluidSimulationOutputDescriptorSet.reset();
 	visualizationOutputDescriptorSet.reset();
+	jacobiInputFromOutputDescriptorSet.reset();
+	jacobiOutputToPressureDescriptorSet.reset();
 
 	imguiFramebuffer.reset();
 	imguiRenderPass.renderPass.reset();
@@ -871,13 +873,44 @@ void FluidSimulation::computeFluidSimulation()
 
 	// Fifth pass: Compute Jacobi Iteration
 	vkCmdBindPipeline(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipeline->getHandle());
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &fluidSimulationInputDescriptorSet->getHandle(), 0u, nullptr);
-	vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &fluidSimulationOutputDescriptorSet->getHandle(), 0u, nullptr);
 	vkCmdPushConstants(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(FluidSimulationPushConstant), &fluidSimulationPushConstant);
 
+	// Ping-pong between the pressure input image and the shared output image.
+	// The final result needs to be moved back into the pressure image, and only when the iteration count is odd.
 	for (int i = 0; i < jacobiIterationCount; ++i)
 	{
+		const bool writeToPressureImage = (i % 2) == 1;
+		const VkDescriptorSet inputDescriptorSet = writeToPressureImage ? jacobiInputFromOutputDescriptorSet->getHandle() : fluidSimulationInputDescriptorSet->getHandle();
+		const VkDescriptorSet outputDescriptorSet = writeToPressureImage ? jacobiOutputToPressureDescriptorSet->getHandle() : fluidSimulationOutputDescriptorSet->getHandle();
+
+		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 0u, 1u, &inputDescriptorSet, 0u, nullptr);
+		vkCmdBindDescriptorSets(frameData.commandBuffers[currentFrame][0]->getHandle(), pipelines.computeJacobi.pipeline->getBindPoint(), pipelines.computeJacobi.pipelineState->getPipelineLayout().getHandle(), 1u, 1u, &outputDescriptorSet, 0u, nullptr);
 		vkCmdDispatch(frameData.commandBuffers[currentFrame][0]->getHandle(), fluidWorkgroupCount, 1u, 1u);
+
+		// Make this iteration's write visible to the next iteration's sampled read, and order the next read/write after it
+		VkMemoryBarrier2 jacobiMemoryBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+		jacobiMemoryBarrier.pNext = nullptr;
+		jacobiMemoryBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		jacobiMemoryBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+		jacobiMemoryBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		jacobiMemoryBarrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+
+		VkDependencyInfo jacobiDependencyInfo{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+		jacobiDependencyInfo.pNext = nullptr;
+		jacobiDependencyInfo.dependencyFlags = 0u;
+		jacobiDependencyInfo.memoryBarrierCount = 1u;
+		jacobiDependencyInfo.pMemoryBarriers = &jacobiMemoryBarrier;
+		jacobiDependencyInfo.bufferMemoryBarrierCount = 0u;
+		jacobiDependencyInfo.pBufferMemoryBarriers = nullptr;
+		jacobiDependencyInfo.imageMemoryBarrierCount = 0u;
+		jacobiDependencyInfo.pImageMemoryBarriers = nullptr;
+
+		vkCmdPipelineBarrier2KHR(frameData.commandBuffers[currentFrame][0]->getHandle(), &jacobiDependencyInfo);
+	}
+
+	// Even iteration counts end with the result in the pressure image; odd counts leave it in the output image
+	if ((jacobiIterationCount % 2) == 1)
+	{
 		copyFluidOutputTextureToInputTexture(fluidPressureInputImageView->getImage());
 	}
 
@@ -1806,7 +1839,7 @@ void FluidSimulation::initializeFluidSimulationResources()
 	VkFormat fluidVelocityDivergenceInputImageFormat = fluidVelocityDivergenceInputImage->getFormat();
 	fluidVelocityDivergenceInputImageView = std::make_unique<ImageView>(std::move(fluidVelocityDivergenceInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidVelocityDivergenceInputImageFormat);
 
-	std::unique_ptr<Image> fluidPressureInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+	std::unique_ptr<Image> fluidPressureInputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
 	VkFormat fluidPressureInputImageFormat = fluidPressureInputImage->getFormat();
 	fluidPressureInputImageView = std::make_unique<ImageView>(std::move(fluidPressureInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidPressureInputImageFormat);
 
@@ -1815,7 +1848,7 @@ void FluidSimulation::initializeFluidSimulationResources()
 	fluidDensityInputImageView = std::make_unique<ImageView>(std::move(fluidDensityInputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidDensityInputImageFormat);
 
 	// TODO: the VK_IMAGE_USAGE_TRANSFER_DST_BIT flag is required since in createTextureImage, there is code to 0 initialize we should do the initialization in a shader and remove this flag eventually
-	std::unique_ptr<Image> fluidSimulationOutputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+	std::unique_ptr<Image> fluidSimulationOutputImage = createTextureImageWithInitialValue(swapchain->getProperties().imageExtent.width, swapchain->getProperties().imageExtent.height, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 	VkFormat fluidSimulationOutputImageFormat = fluidSimulationOutputImage->getFormat();
 	fluidSimulationOutputImageView = std::make_unique<ImageView>(std::move(fluidSimulationOutputImage), VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, fluidSimulationOutputImageFormat);
 
@@ -1974,11 +2007,57 @@ void FluidSimulation::createDescriptorSets()
 	writeVisualizationOutputDescriptorSet.pBufferInfo = nullptr;
 	writeVisualizationOutputDescriptorSet.pTexelBufferView = nullptr;
 
-	std::array<VkWriteDescriptorSet, 3> writeDescriptorSets
+	// Jacobi ping-pong input set: same as the simulation input set, but pressure (binding 2) samples the shared output image
+	VkDescriptorSetAllocateInfo jacobiInputFromOutputDescriptorSetAllocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	jacobiInputFromOutputDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
+	jacobiInputFromOutputDescriptorSetAllocateInfo.descriptorSetCount = 1u;
+	jacobiInputFromOutputDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationInputDescriptorSetLayout->getHandle();
+	jacobiInputFromOutputDescriptorSet = std::make_unique<DescriptorSet>(*device, jacobiInputFromOutputDescriptorSetAllocateInfo);
+	setDebugUtilsObjectName(device->getHandle(), jacobiInputFromOutputDescriptorSet->getHandle(), "jacobiInputFromOutputDescriptorSet");
+
+	VkDescriptorImageInfo jacobiSampledOutputTextureInfo{};
+	jacobiSampledOutputTextureInfo.sampler = textureSampler->getHandle();
+	jacobiSampledOutputTextureInfo.imageView = fluidSimulationOutputImageView->getHandle();
+	jacobiSampledOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	std::array<VkDescriptorImageInfo, 4> jacobiInputFromOutputTextureInfos{ fluidVelocityInputTextureInfo, fluidVelocityDivergenceInputTextureInfo, jacobiSampledOutputTextureInfo, fluidDensityInputTextureInfo };
+
+	VkWriteDescriptorSet writeJacobiInputFromOutputDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeJacobiInputFromOutputDescriptorSet.dstSet = jacobiInputFromOutputDescriptorSet->getHandle();
+	writeJacobiInputFromOutputDescriptorSet.dstBinding = 0u;
+	writeJacobiInputFromOutputDescriptorSet.dstArrayElement = 0u;
+	writeJacobiInputFromOutputDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writeJacobiInputFromOutputDescriptorSet.descriptorCount = to_u32(jacobiInputFromOutputTextureInfos.size());
+	writeJacobiInputFromOutputDescriptorSet.pImageInfo = jacobiInputFromOutputTextureInfos.data();
+
+	// Jacobi ping-pong output set: same as the simulation output set, but it writes the pressure input image instead
+	VkDescriptorSetAllocateInfo jacobiOutputToPressureDescriptorSetAllocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	jacobiOutputToPressureDescriptorSetAllocateInfo.descriptorPool = descriptorPool->getHandle();
+	jacobiOutputToPressureDescriptorSetAllocateInfo.descriptorSetCount = 1u;
+	jacobiOutputToPressureDescriptorSetAllocateInfo.pSetLayouts = &fluidSimulationOutputDescriptorSetLayout->getHandle();
+	jacobiOutputToPressureDescriptorSet = std::make_unique<DescriptorSet>(*device, jacobiOutputToPressureDescriptorSetAllocateInfo);
+	setDebugUtilsObjectName(device->getHandle(), jacobiOutputToPressureDescriptorSet->getHandle(), "jacobiOutputToPressureDescriptorSet");
+
+	VkDescriptorImageInfo fluidPressureOutputTextureInfo{};
+	fluidPressureOutputTextureInfo.sampler = VK_NULL_HANDLE;
+	fluidPressureOutputTextureInfo.imageView = fluidPressureInputImageView->getHandle();
+	fluidPressureOutputTextureInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	std::array<VkDescriptorImageInfo, 1> jacobiOutputToPressureTextureInfos{ fluidPressureOutputTextureInfo };
+
+	VkWriteDescriptorSet writeJacobiOutputToPressureDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writeJacobiOutputToPressureDescriptorSet.dstSet = jacobiOutputToPressureDescriptorSet->getHandle();
+	writeJacobiOutputToPressureDescriptorSet.dstBinding = 0u;
+	writeJacobiOutputToPressureDescriptorSet.dstArrayElement = 0u;
+	writeJacobiOutputToPressureDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	writeJacobiOutputToPressureDescriptorSet.descriptorCount = to_u32(jacobiOutputToPressureTextureInfos.size());
+	writeJacobiOutputToPressureDescriptorSet.pImageInfo = jacobiOutputToPressureTextureInfos.data();
+
+	std::array<VkWriteDescriptorSet, 5> writeDescriptorSets
 	{
 		writeFluidSimulationInputDescriptorSet,
 		writeFluidSimulationOutputDescriptorSet,
-		writeVisualizationOutputDescriptorSet
+		writeVisualizationOutputDescriptorSet,
+		writeJacobiInputFromOutputDescriptorSet,
+		writeJacobiOutputToPressureDescriptorSet
 	};
 	vkUpdateDescriptorSets(device->getHandle(), to_u32(writeDescriptorSets.size()), writeDescriptorSets.data(), 0, nullptr);
 }
